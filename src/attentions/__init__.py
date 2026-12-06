@@ -1,0 +1,1 @@
+"""Book-style attention demos (kept as learning artifacts)."""
