@@ -33,41 +33,17 @@ from src.LLM_arch.model import (
     kv_cache_bytes,
     param_count,
 )
+from src.corpus import load_corpus
 from src.tokenizer import Tokenizer
 
 
 def load_text(path: str, max_chars: int | None = None) -> str:
-    """Read a text file or every file in a directory (sorted, blank-line joined)."""
-    if os.path.isdir(path):
-        files = sorted(
-            os.path.join(root, name)
-            for root, _, names in os.walk(path)
-            for name in names
-        )
-        if not files:
-            raise SystemExit(f"no files found in {path}")
+    """Read a document or every supported document in a directory.
 
-        chunks: list[str] = []
-        for file in files:
-            try:
-                with open(file, encoding="utf-8") as f:
-                    chunk = f.read()
-            except (OSError, UnicodeDecodeError) as exc:
-                print(f"[data] skipping {file}: {exc}")
-                continue
-            if chunk:
-                chunks.append(chunk)
-                print(f"[data] loaded {file}: {len(chunk)} characters")
-        text = "\n\n".join(chunks)
-    else:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-
-    if max_chars is not None:
-        text = text[:max_chars]
-    if not text:
-        raise SystemExit(f"no text found in {path}")
-    return text
+    PDF, DOCX, EPUB, Markdown and plain text are handled by ``src.corpus``;
+    directories are walked sorted and joined with a blank line.
+    """
+    return load_corpus(path, max_chars)
 
 
 def corpus_tag(text: str, num_merges: int) -> str:

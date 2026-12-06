@@ -1,4 +1,4 @@
-.PHONY: all test train compare
+.PHONY: all test train compare corpus
 
 all:
 	@clear
@@ -13,3 +13,6 @@ train:
 
 compare:
 	@uv run python src/compare.py
+
+corpus:
+	@uv run python -m src.corpus data

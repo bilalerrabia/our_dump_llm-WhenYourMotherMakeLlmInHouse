@@ -5,9 +5,10 @@ A learn-by-building GPT ("When your mother makes an LLM in house"): from-scratch
 BPE tokenizer, data loader, embeddings in pure Python, then a PyTorch GPT whose
 components are config-switchable (MHA/GQA, learned PE/RoPE, dense FFN/MoE).
 Follows *Build a LLM from Scratch* (Raschka) and now diverges toward a modern stack.
-Corpus: everything under `data/` (currently `dd.txt`, ~441 KB); files are read
-sorted and joined with a blank line.
-`PLAN.md` is the modernization roadmap; `results/summary.md` holds run comparisons.
+Corpus: everything under `data/` (currently `dd.txt`, ~441 KB). `src/corpus.py`
+reads `.txt .text .md .markdown .rst .pdf .docx .epub`, walks directories sorted,
+joins documents with a blank line, and skips unsupported/unparseable/empty files
+with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` holds run comparisons.
 
 ## Modern model stack (canonical: `src/LLM_arch/`)
 - `config.py` — `GPTConfig` dataclass. Validates divisibility, derives `attn_impl`
@@ -33,21 +34,26 @@ sorted and joined with a blank line.
   vocab + encoded ids under `artifacts/`, random-window batches, AdamW with
   warmup+cosine, grad clip, periodic eval, metrics JSON under `results/`.
   `--tokenizer-only` stops after tokenization; `--retokenize` ignores the caches.
+  `load_text()` delegates to `src/corpus.load_corpus()`, so `--data` accepts any
+  supported document or a directory of them.
   Example: `uv run python src/train.py --steps 200`
 - `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
 
 ## Classic pipeline (unchanged)
 - `main.py` — read data -> pure-Python tokenizer -> sliding windows -> embeddings.
+  `read_data()`/`find_data_files()` now delegate to `src/corpus.py` too.
 - `src/tokenizer.py` — BPE, GPT-2 regex pre-tokenizer, save/load vocab+merges.
 - `src/data_loader.py`, `src/embedding.py` — pure-Python dataset/embeddings.
 - `src/attentions/` — book demos; module-level code now under `__main__`, import-safe.
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 78 tests.
+- Test: `make test` (`uv run pytest -q`) — 96 tests.
 - Train: `make train` or the example above. Compare: `make compare`.
+- Corpus report: `make corpus` (`uv run python -m src.corpus data`).
 - Classic demo: `make` / `uv run python main.py`.
-- Python 3.14.4, torch 2.14.1 (CPU-only here), uv-managed.
+- Python 3.14.4, torch 2.14.1 (CPU-only here), uv-managed. `[tool.uv] package =
+  false` keeps `uv add`/`uv sync` from trying to build a `src/our_llm` wheel.
 
 ## Results so far (tiny 1.1M-param era; 2 seeds, 200 steps, dd.txt, 1000 merges)
 - learned PE + MHA: val 6.117, 1.130M params, 512 KB KV cache
@@ -62,7 +68,17 @@ A longer default-GQA run (1000 steps) reached val 5.224 (`results/long/`).
   cache). The trainer caches ids once in `artifacts/`; never re-encode per run.
 - Root `tokenizer_vocab*.json` is an older 14,970-merge cache (~150 KB corpus), stale
   vs current data. Training experiments use their own 1000-merge cache in `artifacts/`.
-- `find_data_files()` in `main.py` ignores `DATA_EXTENSIONS` and reads every file in `data/`.
+- `find_data_files()`/`read_data()` in `main.py` delegate to `src/corpus.py`, so the
+  demo and the trainer read the same documents (the old `DATA_EXTENSIONS` gotcha is gone).
+- Corpus formats: plain text is appended as read (universal newlines only), while
+  PDF/DOCX/EPUB text is whitespace-normalized. That split is deliberate: it keeps
+  existing `.txt` corpora on their old cache tag (`dd.txt` -> `6f781f9e9e`).
+- Scanned PDFs have no text layer; pypdf returns nothing and the file is skipped.
+  OCR them (`ocrmypdf`) before ingesting. DOCX table cells land after all paragraphs;
+  adding a format is one entry in `corpus.EXTRACTORS` (extraction libs are lazy imports).
+- `--expert-inner-dim` defaults to 3120 regardless of `--emb-dim`, so a tiny smoke
+  config still builds a huge FFN (d=32, 1 layer -> 225k params). Set it explicitly
+  when faking small models.
 - `artifacts/` and `results/` are gitignored generated output.
 - Tests import as `from src.LLM_arch...`; `tests/conftest.py` makes `src` importable.
 - `.env` holds an API key — never commit it.

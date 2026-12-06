@@ -1,1 +1,3 @@
-1. make it multi mudel: accept the pdfs .md amd txt everything to train data/ .
+[x] 1. accept pdfs, md, txt (plus docx/epub) into train data — done in src/corpus.py (make corpus)
+2. get real text into data/ — 441 KB now; 100 MB+ for a real run, so the corpus is still the gate
+3. optional: MLA (PLAN.md phase 5) — last unbuilt architecture axis

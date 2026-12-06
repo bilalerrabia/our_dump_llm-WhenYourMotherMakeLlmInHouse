@@ -11,6 +11,7 @@ import random
 # Add the src directory to the system path so we can import our modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
+from src.corpus import find_corpus_files, load_corpus
 from src.tokenizer import Tokenizer
 from src.data_loader import DatasetPreparation, create_dataloader
 from src.embedding import (
@@ -21,8 +22,7 @@ from src.embedding import (
 )
 
 # --- Pipeline configuration -------------------------------------------------
-DATA_DIR = "data"  # training corpus directory (every *.txt file is loaded)
-DATA_EXTENSIONS = (".txt",".md")
+DATA_DIR = "data"  # corpus directory (txt, md, pdf, docx, epub are read)
 VOCAB_CACHE_FILE = "tokenizer_vocab.json"  # cache file path
 MERGE_RATIO = 10  # num_merges = len(data) // MERGE_RATIO (10% of the text)
 CONTEXT_WINDOW = 4
@@ -33,15 +33,8 @@ RANDOM_SEED = 123
 
 
 def find_data_files(path: str) -> list[str]:
-    """Return the text files to read, sorted so the corpus is reproducible."""
-    if not os.path.isdir(path):
-        return [path]
-
-    return sorted(
-        os.path.join(root, name)
-        for root, _, names in os.walk(path)
-        for name in names
-    )
+    """Return the supported documents to read, sorted so the corpus is reproducible."""
+    return find_corpus_files(path)
 
 
 def read_data(path: str) -> str:
@@ -51,23 +44,11 @@ def read_data(path: str) -> str:
     across document boundaries. Exits gracefully (empty string) when nothing
     can be read.
     """
-    files = find_data_files(path)
-    if not files:
-        print(f"Error: no training files found in {path}")
+    try:
+        return load_corpus(path)
+    except SystemExit as exc:
+        print(f"Error: {exc}")
         return ""
-
-    chunks: list[str] = []
-    for file in files:
-        try:
-            with open(file, "r", encoding="utf-8") as f:
-                text = f.read()
-        except IOError as e:
-            print(f"Error reading file {file}: {e}")
-            continue
-        print(f"Loaded {file}: {len(text)} characters")
-        chunks.append(text)
-
-    return "\n\n".join(chunks)
 
 
 def build_tokenizer(text: str, num_merges: int, vocab_cache_file: str) -> Tokenizer:

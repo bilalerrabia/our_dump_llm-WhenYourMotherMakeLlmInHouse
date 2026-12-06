@@ -19,6 +19,25 @@ uv sync
 make test          # uv run pytest -q
 ```
 
+## Corpus
+
+`--data` (default `data`) accepts one document or a directory. Supported
+formats: `.txt`, `.text`, `.md`, `.markdown`, `.rst`, `.pdf`, `.docx`, `.epub`.
+Directories are walked sorted, documents are joined with a blank line, and
+files with other suffixes (or with nothing extractable) are skipped with a
+printed reason. Plain text is appended as-is; PDF/DOCX/EPUB text is
+whitespace-normalized. The tokenizer/ids cache is keyed by the hash of the
+joined text, so adding or replacing documents re-tokenizes automatically.
+
+```bash
+uv run python -m src.corpus data   # per-file character report
+make corpus                        # same
+```
+
+Scanned PDFs carry no text layer — OCR them first (e.g. `ocrmypdf`) and ingest
+that output. To support another format, add one suffix to `EXTRACTORS` in
+`src/corpus.py`.
+
 ## Training
 
 All training goes through `src/train.py`. On the first run it trains a BPE
@@ -63,7 +82,7 @@ first run does both and later runs reuse the cache. Changing `--merges`,
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--data` | `data` | corpus file or directory (all files) |
+| `--data` | `data` | corpus file or directory (txt/md/rst/pdf/docx/epub) |
 | `--merges` | `1000` | BPE merges (vocab = 256 + merges) |
 | `--steps` | `200` | optimizer steps |
 | `--batch-size` | `8` | batch size |
@@ -107,6 +126,7 @@ make    # uv sync + main.py: tokenize -> sliding windows -> embeddings
 ## Layout
 
 - `src/tokenizer.py`, `src/data_loader.py`, `src/embedding.py` — pure Python
+- `src/corpus.py` — document ingestion (txt/md/rst/pdf/docx/epub -> text)
 - `src/LLM_arch/` — GPT model, RoPE, GQA attention, MoE, config
 - `src/train.py`, `src/compare.py` — training and comparison harness
 - `PLAN.md` — roadmap; `AGENT.md` — project memory; `results/summary.md` — comparisons
