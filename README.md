@@ -1,0 +1,114 @@
+# our-llm
+
+A from-scratch GPT built as a learning project: pure-Python BPE tokenizer, data
+loader and embeddings, plus a PyTorch GPT with switchable components — **RoPE**
+positional encoding, **grouped-query attention (GQA)**, and optional **MoE**
+feed-forward layers.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/) and Python >= 3.14.
+
+```bash
+uv sync
+```
+
+## Test
+
+```bash
+make test          # uv run pytest -q
+```
+
+## Training
+
+All training goes through `src/train.py`. On the first run it trains a BPE
+tokenizer on every file under `data/` (currently `dd.txt`, 1000 merges by
+default), caches the vocabulary and encoded token ids under `artifacts/`, then
+trains the model. Later runs reuse the cache. Shortcut: `make train` (default
+settings). Training shows a tqdm progress bar with live loss/aux/lr values.
+The default model is 133.7M parameters (d=768, 21 layers, 12 heads, 3 KV heads,
+GELU FFN width 3120); the exact count depends on the tokenizer vocabulary
+(1,256 at 1,000 merges). The fp32 training state is ~2.2 GB; free memory first
+(7.6 GB total on this box).
+
+### Train the tokenizer only
+
+```bash
+uv run python src/train.py --tokenizer-only
+```
+
+Prints token count, vocabulary size and cache paths, then exits. The first run
+trains and caches; later runs load the cache.
+
+### Train the LLM only
+
+```bash
+uv run python src/train.py --steps 200
+```
+
+Reuses cached tokenizer/ids when present. If the cache is missing, it trains
+the tokenizer first (both steps, harmless).
+
+### Train both / force a fresh tokenizer
+
+```bash
+uv run python src/train.py --retokenize --merges 1000 --steps 200
+```
+
+`--retokenize` ignores cached vocab/ids and rebuilds them. Without it, the
+first run does both and later runs reuse the cache. Changing `--merges`,
+`--data` or `--max-chars` also changes the cache key.
+
+### Useful options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--data` | `data` | corpus file or directory (all files) |
+| `--merges` | `1000` | BPE merges (vocab = 256 + merges) |
+| `--steps` | `200` | optimizer steps |
+| `--batch-size` | `8` | batch size |
+| `--context-length` | `128` | sequence length |
+| `--emb-dim` / `--n-layers` | `768` / `21` | model width / depth |
+| `--n-heads` / `--n-kv-heads` | `12` / `3` | query / KV heads (GQA) |
+| `--expert-inner-dim` | `3120` | FFN inner width (dense and experts) |
+| `--pos` / `--attn` | `rope` / `gqa` | positional encoding / attention |
+| `--n-experts` / `--top-k` | `1` / `1` | MoE experts (e.g. `4` / `2`) |
+| `--seed` | `123` | RNG seed |
+| `--out` / `--ckpt` | auto / none | metrics JSON / checkpoint path |
+
+Examples:
+
+```bash
+# default: RoPE + GQA
+uv run python src/train.py --steps 200
+
+# MHA baseline, learned positions
+uv run python src/train.py --attn mha --n-kv-heads 4 --pos learned --out results/mha.json
+
+# MoE: 4 experts, top-2
+uv run python src/train.py --n-experts 4 --top-k 2 --out results/moe.json
+```
+
+## Compare runs
+
+```bash
+make compare                             # 200-step runs
+uv run python src/compare.py --steps 0   # all step budgets
+```
+
+Writes `results/summary.md`.
+
+## Classic pure-Python demo
+
+```bash
+make    # uv sync + main.py: tokenize -> sliding windows -> embeddings
+```
+
+## Layout
+
+- `src/tokenizer.py`, `src/data_loader.py`, `src/embedding.py` — pure Python
+- `src/LLM_arch/` — GPT model, RoPE, GQA attention, MoE, config
+- `src/train.py`, `src/compare.py` — training and comparison harness
+- `PLAN.md` — roadmap; `AGENT.md` — project memory; `results/summary.md` — comparisons
+
+Generated `artifacts/` (tokenizer/ids caches) and `results/` are gitignored.

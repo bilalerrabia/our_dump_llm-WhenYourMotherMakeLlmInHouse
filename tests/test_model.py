@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 
@@ -10,8 +12,8 @@ from src.LLM_arch.model import (
 )
 
 
-def tiny_config(**overrides):
-    base = dict(
+def tiny_config(**overrides: Any) -> GPTConfig:
+    base: dict[str, Any] = dict(
         vocab_size=64,
         context_length=16,
         emb_dim=32,
@@ -20,6 +22,7 @@ def tiny_config(**overrides):
         n_layers=2,
         drop_rate=0.0,
         pos_encoding="rope",
+        expert_inner_dim=None,
     )
     base.update(overrides)
     return GPTConfig(**base)
@@ -42,6 +45,14 @@ def test_default_attention_is_gqa():
     cfg = GPTConfig()
     assert cfg.attn_impl == "gqa"
     assert cfg.n_kv_heads < cfg.n_heads
+
+
+def test_default_model_is_133_7m():
+    cfg = GPTConfig()
+    with torch.device("meta"):
+        model = GPTModel(cfg)
+    params = param_count(model)
+    assert 133.6e6 <= params <= 133.8e6
 
 
 def test_gqa_with_full_kv_heads_derives_mha():

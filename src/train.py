@@ -160,7 +160,7 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
     elif args.n_kv_heads is not None:
         n_kv_heads = args.n_kv_heads
     else:
-        n_kv_heads = max(1, args.n_heads // 2)
+        n_kv_heads = max(1, args.n_heads // 4)
 
     return GPTConfig(
         vocab_size=vocab_size,
@@ -360,10 +360,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=20)
 
     parser.add_argument("--context-length", type=int, default=128)
-    parser.add_argument("--emb-dim", type=int, default=128)
-    parser.add_argument("--n-heads", type=int, default=4)
+    parser.add_argument("--emb-dim", type=int, default=768)
+    parser.add_argument("--n-heads", type=int, default=12)
     parser.add_argument("--n-kv-heads", type=int, default=None)
-    parser.add_argument("--n-layers", type=int, default=4)
+    parser.add_argument("--n-layers", type=int, default=21)
     parser.add_argument("--drop-rate", type=float, default=0.1)
     parser.add_argument("--qkv-bias", action="store_true")
     parser.add_argument("--pos", choices=["learned", "rope"], default="rope")
@@ -373,7 +373,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--n-experts", type=int, default=1)
     parser.add_argument("--top-k", type=int, default=1)
     parser.add_argument("--aux-loss-coef", type=float, default=0.01)
-    parser.add_argument("--expert-inner-dim", type=int, default=None)
+    parser.add_argument("--expert-inner-dim", type=int, default=3120)
 
     parser.add_argument("--out", default=None, help="metrics JSON path")
     parser.add_argument("--ckpt", default=None, help="checkpoint path")

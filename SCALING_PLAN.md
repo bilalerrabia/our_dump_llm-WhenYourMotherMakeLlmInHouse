@@ -159,3 +159,100 @@ model becomes several billion parameters and the hardware budget multiplies.
 
 The honest summary: the model size is a data, memory and GPU problem, not a
 `GPTConfig` problem. The config is one line; the run is a small cluster.
+
+## 11. Can fp16 + MoE make this machine work? (measured)
+
+Benchmark on this box (10 cores, torch 2.14.1, 1024x1024 matmul, 5 reps):
+
+| dtype | throughput |
+|---|---|
+| fp32 | **413 GFLOPS** |
+| fp16 | **1.8 GFLOPS** |
+| bf16 | **2.0 GFLOPS** |
+
+CPU flags are AVX2 + F16C only; no AVX512, no AMX. PyTorch's fp16/bf16 path is
+~200x slower than fp32 here. fp16 helps **storage**, not speed, on this CPU.
+
+Memory for 1.337B parameters:
+
+| Training setup | Weights | Grads | Optimizer | Total |
+|---|---|---|---|---|
+| pure fp16 + Adam | 2.67 GB | 2.67 GB | 5.35 GB | **10.7 GB** |
+| bf16 + fp32 master + Adam | 8.0 GB | 2.67 GB | 10.7 GB | **21.4 GB** |
+| bf16 + fp32 master + 8-bit Adam | 8.0 GB | 2.67 GB | 2.67 GB | **13.4 GB** |
+| pure fp16 + SGD | 2.67 GB | 2.67 GB | 0 | **5.35 GB + activations** |
+
+Machine total RAM is 7.6 GB; only ~1.6 GB is free right now. Even the cheapest
+optimizer setup (fp16 + SGD) leaves no room for activations, data, or the OS.
+
+**MoE does not reduce the memory table.** All 1.337B total parameters (every
+expert) plus their optimizer states must be resident; only FLOPs per token drop,
+to the active parameters (e.g. ~0.5B for 8 experts top-2). CPU expert dispatch
+adds overhead and poor cache locality.
+
+Compute at the measured fp32 peak (413 GFLOPS; 100-200 GFLOPS realistic for
+training):
+
+| Run | Dense 1.337B | MoE ~0.5B active |
+|---|---|---|
+| 1B tokens | ~225 days peak, 450-900 realistic | ~84 days peak, 170-340 realistic |
+| 10M tokens | ~2-6 days | ~1-2 days |
+
+Inference (fp16 weights 2.67 GB + ~0.1-0.5 GB KV/activations) fits only after
+freeing RAM (currently 1.6 GB available). Dense CPU generation is ~1-5 tok/s;
+MoE can read fewer expert weights per token but still needs all 2.67 GB resident.
+4-bit quantization (~0.7 GB) is the practical local inference option.
+
+**Verdict:** training on this machine is impossible even with fp16 + MoE.
+Inference is possible only after freeing memory, and it will be slow. The
+1.337B run requires a GPU.
+
+## 12. The 137M option (the first size that actually fits here)
+
+Counted configurations (dense, RoPE, GQA, untied embeddings):
+
+| Vocab | d | L | H | KV | SwiGLU inner | Params | Embedding share |
+|---|---|---|---|---|---|---|---|
+| 32,000 | 768 | 14 | 12 | 3 | 2088 | **137.2M** | 35.8% |
+| 50,257 (GPT-2) | 768 | 10 | 12 | 3 | 1976 | **137.5M** | 56.1% |
+| 1,256 (current) | 768 | 22 | 12 | 3 | 2032 | **137.4M** | 1.4% |
+| 32,000 | 1024 | 7 | 16 | 4 | 2500 | 137.7M | 47.6% (wide/shallow) |
+
+Memory: fp32 weights 0.55 GB + grads 0.55 GB + Adam 1.10 GB = **2.19 GB**, plus
+activations; with fp16 weights and 8-bit Adam ~**1.6 GB**. That fits the 7.6 GB
+machine, but the box currently has only ~1.6 GB free, so other apps must be
+closed. A full fp32 checkpoint is ~2.2 GB; 1B tokens are ~2 GB as uint16
+(2.7B ~5.4 GB), so the 12 GB disk is enough if raw text is deleted after
+tokenizing.
+
+Compute (0.822 GFLOP/token at 137M):
+
+| Tokens | Local, 413 GFLOPS peak | Local, ~150 GFLOPS realistic | 1x A100 (~120 TFLOPS) | 1x 4090 (~30 TFLOPS) |
+|---|---|---|---|---|
+| 10M | 5 h | 15 h | <10 min | ~30 min |
+| 100M | 2.3 days | 6.3 days | ~12 min | ~50 min |
+| 500M | 11.5 days | 32 days | ~1 h | ~4 h |
+| 1B | 23 days | 63 days | ~2 h | ~8 h |
+| 2.7B (Chinchilla-ish) | 62 days | 171 days | ~5 h | ~21 h |
+
+Data is still the gate: the current corpus is 154k tokens, ~650x short of 100M.
+A 32k vocab needs at least ~100 MB of varied text; on the current 441 KB corpus
+only the V=1,256 config makes sense, and it will largely memorize.
+
+**Verdict:** yes, 137M is the first size that is genuinely trainable on this
+machine — memory fits (after freeing RAM), and 10-100M tokens take hours to a
+week. A real 1B-token run is 1-2 months locally but only 2-4 hours on one
+rented A100. So: 137M is the best local target; rent a GPU for a day for the
+serious run.
+
+### Implemented config (GELU FFN)
+
+The tables above count SwiGLU variants; the repo's `FeedForward` is GELU with a
+configurable inner width (`2*d*inner + inner + d`). The implemented 133.7M
+architecture is:
+
+    vocab 1,256, d=768, L=21, H=12, KV=3, inner=3,120
+    -> 133,697,520 parameters (133.70M)
+
+It assumes the current 1,000-merge tokenizer (vocab 1,256); changing `--merges`
+or the corpus changes the vocabulary and therefore the count slightly.

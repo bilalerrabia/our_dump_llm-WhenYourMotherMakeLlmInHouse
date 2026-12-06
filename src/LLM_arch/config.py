@@ -13,12 +13,12 @@ class GPTConfig:
     ``attn_impl="mla"`` is reserved for the latent-attention phase.
     """
 
-    vocab_size: int = 15226
+    vocab_size: int = 1256
     context_length: int = 128
-    emb_dim: int = 128
-    n_heads: int = 4
-    n_kv_heads: int = 2
-    n_layers: int = 4
+    emb_dim: int = 768
+    n_heads: int = 12
+    n_kv_heads: int = 3
+    n_layers: int = 21
     drop_rate: float = 0.1
     qkv_bias: bool = False
     pos_encoding: str = "rope"  # "learned" | "rope"
@@ -27,7 +27,7 @@ class GPTConfig:
     n_experts: int = 1
     top_k: int = 1
     aux_loss_coef: float = 0.01
-    expert_inner_dim: int | None = None
+    expert_inner_dim: int | None = 3120
     capacity_factor: float | None = None
 
     def __post_init__(self) -> None:

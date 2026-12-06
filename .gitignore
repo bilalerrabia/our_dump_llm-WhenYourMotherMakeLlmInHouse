@@ -3,3 +3,5 @@ __pycache__
 to_fix.txt
 todo
 .env
+artifacts/
+results/

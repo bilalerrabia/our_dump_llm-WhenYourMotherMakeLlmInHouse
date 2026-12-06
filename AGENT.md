@@ -1,42 +1,72 @@
 # Project Memory — our-llm
 
 ## What this is
-A learn-by-building GPT project ("When your mother makes an LLM in house"):
-from-scratch BPE tokenizer, data loader, embeddings in **pure Python**, then
-PyTorch attention/GPT modules following *Build a LLM from Scratch* (Raschka).
-Corpus: `data/frankenstein.txt` (441 KB). `README.md` is empty; notes live in `todo.txt`
-and two big notebooks under `src/`.
+A learn-by-building GPT ("When your mother makes an LLM in house"): from-scratch
+BPE tokenizer, data loader, embeddings in pure Python, then a PyTorch GPT whose
+components are config-switchable (MHA/GQA, learned PE/RoPE, dense FFN/MoE).
+Follows *Build a LLM from Scratch* (Raschka) and now diverges toward a modern stack.
+Corpus: everything under `data/` (currently `dd.txt`, ~441 KB); files are read
+sorted and joined with a blank line.
+`PLAN.md` is the modernization roadmap; `results/summary.md` holds run comparisons.
 
-## Layout
-- `main.py` — entry point: read `data/*.txt` -> tokenize -> sliding-window batches -> embeddings.
-  Config constants at top (CONTEXT_WINDOW=4, STRIDE=4, BATCH_SIZE=8, OUTPUT_DIM=256, MERGE_RATIO=10).
-  num_merges = len(text) // 10; vocab_size = 256 + len(tokenizer.map_replace).
-- `src/tokenizer.py` — `Tokenizer`: BPE, GPT-2 regex pre-tokenizer, `map_replace: {new_id: (l, r)}`,
-  `train/encode/decoder/save_vocab/load_vocab` (vocab.json + derived `*_merges.json`).
-- `src/data_loader.py` — pure-Python `DatasetPreparation` (input = window, target = shifted by 1)
-  + `create_dataloader` generator (shuffle/drop_last).
-- `src/embedding.py` — pure-Python `Embedding` lookup, `sinusoidal_positional_encoding`,
-  `add_embeddings` (broadcast (B,S,D)+(S,D)), `get_shape`.
-- `src/attentions/` — PyTorch, executed at import (module-level demo code):
-  `simplified_attention.py`, `self_attention.py` (+`SelfAttention` class),
-  `causel_attention.py` (`CausalAttention`, note the filename typo),
-  `multi_head_attention.py` (`MultiHeadAttention`, references undefined `batch` at module level -> crashes if imported).
-- `src/LLM_arch/llm_class.py` — GPT skeleton: `DummyGPTModel`, `LayerNorm`, `GELU`,
-  `FeedForward`, `TransformerBlock`; cfg dict (GPT-2 124M sizes: vocab 50257, ctx 1024, emb 768).
-- `src/our_llm/__init__.py` — stub `main()` (declared as console script `our-llm` in pyproject).
-- Tests: `tests/` cover tokenizer, data_loader, embedding — **53 passed** via `uv run pytest -q`
-  (or `make test`). `tests/conftest.py` makes `src` importable.
+## Modern model stack (canonical: `src/LLM_arch/`)
+- `config.py` — `GPTConfig` dataclass. Validates divisibility, derives `attn_impl`
+  from `n_kv_heads` (equal -> mha, fewer -> gqa); `pos_encoding` in {learned, rope};
+  MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`).
+  Default model is 133.7M: d=768, 21 layers, 12 heads, 3 KV heads, GELU FFN
+  inner 3120, vocab 1256; RoPE + GQA. MHA stays available for baselines.
+- `rope.py` — `RotaryEmbedding` (split-half / Llama convention), precomputed cos/sin
+  cache, `position_offset` for future KV-cache decoding.
+- `attention.py` — one `Attention` class: `n_kv_heads < n_heads` is GQA (KV expanded
+  with `repeat_interleave`), causal mask buffer, RoPE applied to q/k before expansion.
+- `layers.py` — `LayerNorm`, `GELU` (tanh approximation), dense `FeedForward`.
+- `moe.py` — `Router` (top-k, renormalized), `MoE` (per-expert dispatch + weighted
+  combine), `load_balancing_loss` (Switch-style; uniform routing -> 1.0).
+- `model.py` — `TransformerBlock` (pre-norm, residuals), `GPTModel`; `last_aux_loss`
+  exposes the mean MoE aux loss to the trainer; `param_count`,
+  `active_param_count` (top_k/n_experts of experts), `kv_cache_bytes`.
+- `llm_class.py` — older book skeleton (`DummyGPTModel` etc.), now import-safe but
+  superseded by `model.py`.
+
+## Harness
+- `src/train.py` — tiny training/eval CLI. Trains/loads a small tokenizer, caches
+  vocab + encoded ids under `artifacts/`, random-window batches, AdamW with
+  warmup+cosine, grad clip, periodic eval, metrics JSON under `results/`.
+  `--tokenizer-only` stops after tokenization; `--retokenize` ignores the caches.
+  Example: `uv run python src/train.py --steps 200`
+- `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
+
+## Classic pipeline (unchanged)
+- `main.py` — read data -> pure-Python tokenizer -> sliding windows -> embeddings.
+- `src/tokenizer.py` — BPE, GPT-2 regex pre-tokenizer, save/load vocab+merges.
+- `src/data_loader.py`, `src/embedding.py` — pure-Python dataset/embeddings.
+- `src/attentions/` — book demos; module-level code now under `__main__`, import-safe.
+  `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Run: `make` (uv sync + `uv run python3 main.py`) or `uv run python main.py`
-- Test: `make test`
-- Python >= 3.14, managed with uv; deps: numpy, regex, torch, tqdm (+ pytest dev).
-- Notebooks contain the full book walkthrough (312 + 443 cells); `src/` modules are the distilled versions.
+- Test: `make test` (`uv run pytest -q`) — 78 tests.
+- Train: `make train` or the example above. Compare: `make compare`.
+- Classic demo: `make` / `uv run python main.py`.
+- Python 3.14.4, torch 2.14.1 (CPU-only here), uv-managed.
+
+## Results so far (tiny 1.1M-param era; 2 seeds, 200 steps, dd.txt, 1000 merges)
+- learned PE + MHA: val 6.117, 1.130M params, 512 KB KV cache
+- RoPE + MHA: 6.015, 1.113M params
+- RoPE + GQA (2 KV heads): 6.011, 1.048M params, 256 KB KV cache
+- RoPE + MoE (4 experts, top-2): 6.015, 2.696M total / 1.642M active, aux ~1.0
+Tiny-scale, single-corpus numbers: treat quality deltas as directional, not final.
+A longer default-GQA run (1000 steps) reached val 5.224 (`results/long/`).
 
 ## Conventions / gotchas
-- Tests import as `from src.tokenizer import ...`; `main.py` inserts `src/` into sys.path.
-- `tokenizer_vocab.json` / `tokenizer_vocab_merges.json` are the trained cache at repo root;
-  delete them to force retraining.
+- `Tokenizer.encode()` does one full pass per merge (~600 chars/s with the 15k-merge
+  cache). The trainer caches ids once in `artifacts/`; never re-encode per run.
+- Root `tokenizer_vocab*.json` is an older 14,970-merge cache (~150 KB corpus), stale
+  vs current data. Training experiments use their own 1000-merge cache in `artifacts/`.
+- `find_data_files()` in `main.py` ignores `DATA_EXTENSIONS` and reads every file in `data/`.
+- `artifacts/` and `results/` are gitignored generated output.
+- Tests import as `from src.LLM_arch...`; `tests/conftest.py` makes `src` importable.
 - `.env` holds an API key — never commit it.
-- Style: type hints, module docstrings, small pure functions. `todo.txt` tracks next steps
-  (GELU derivative, lint-strict, README from notebook notes).
+- MoE capacity factor / token dropping is not implemented; MLA is phase 5 (config raises).
+- CPU timings vary with machine load; compare tok/s only within the same session.
+- Default 133.7M training state is ~2.2 GB fp32 (weights + grads + Adam); this
+  box has 7.6 GB total RAM, so free memory before a real run.

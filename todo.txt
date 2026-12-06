@@ -1,17 +1,1 @@
-13.37 M parameters.
-search for the DL or the LD for the function like the GELU bosalhi.
-simplified attention equation.
-AI exercices.
-
-use the position embedding from attention is all you need.
-data_test to dir/ not just one file.
-        -> embedding hold the meaning about the words, but the attention hold the relations between the words.
-        -> attention score calculate by the dot prodect.
-        -> Attention weights = softmax(attention scores).
-        -> context vectore(qi) = somme(for token in tokens (attention score(qi, xi) * embedding(xi)))
-search about the torch implimentation of softmax.
-qkv_bias.
-type hints.
-read the whole book notes and transform it to readme.notes.
-make lint-strict.
-
+1. make it multi mudel: accept the pdfs .md amd txt everything to train data/ .
