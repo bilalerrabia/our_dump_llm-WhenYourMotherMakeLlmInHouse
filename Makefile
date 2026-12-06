@@ -1,4 +1,4 @@
-.PHONY: all test
+.PHONY: all test train compare
 
 all:
 	@clear
@@ -7,3 +7,9 @@ all:
 
 test:
 	@uv run pytest -q
+
+train:
+	@uv run python src/train.py
+
+compare:
+	@uv run python src/compare.py
