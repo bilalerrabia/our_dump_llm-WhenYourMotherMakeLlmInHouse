@@ -11,3 +11,4 @@ the whole project from scratch.
 import json
 for nb ` (exit 0)
 - 2026-10-24 03:10 [write_file] AGENT.md - created (2705 bytes)
+- 2026-12-06 15:00 [agent] Added RoPE/GQA/MoE to src/LLM_arch, src/train.py + src/compare.py harness; 78 tests pass; 2-seed comparison in results/summary.md
