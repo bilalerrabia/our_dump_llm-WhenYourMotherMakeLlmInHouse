@@ -150,6 +150,8 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
         pos_encoding=args.pos,
         rope_base=args.rope_base,
         attn_impl=args.attn,
+        kv_lora_rank=args.kv_lora_rank,
+        qk_rope_head_dim=args.qk_rope_head_dim,
         n_experts=args.n_experts,
         top_k=args.top_k,
         aux_loss_coef=args.aux_loss_coef,
@@ -344,7 +346,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--qkv-bias", action="store_true")
     parser.add_argument("--pos", choices=["learned", "rope"], default="rope")
     parser.add_argument("--rope-base", type=float, default=10_000.0)
-    parser.add_argument("--attn", choices=["mha", "gqa"], default="gqa")
+    parser.add_argument("--attn", choices=["mha", "gqa", "mla"], default="gqa")
+    parser.add_argument(
+        "--kv-lora-rank",
+        type=int,
+        default=None,
+        help="MLA latent width (default: emb_dim // 4)",
+    )
+    parser.add_argument(
+        "--qk-rope-head-dim",
+        type=int,
+        default=None,
+        help="MLA decoupled rope slice (default: half a head, rounded to even)",
+    )
 
     parser.add_argument("--n-experts", type=int, default=1)
     parser.add_argument("--top-k", type=int, default=1)

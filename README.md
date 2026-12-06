@@ -2,8 +2,9 @@
 
 A from-scratch GPT built as a learning project: pure-Python BPE tokenizer, data
 loader and embeddings, plus a PyTorch GPT with switchable components — **RoPE**
-positional encoding, **grouped-query attention (GQA)**, and optional **MoE**
-feed-forward layers.
+positional encoding, **grouped-query attention (GQA)**, multi-head **latent
+attention (MLA)**, and optional **MoE** feed-forward layers. Training data can
+come from plain text, Markdown, PDF, DOCX and EPUB files.
 
 ## Setup
 
@@ -88,9 +89,11 @@ first run does both and later runs reuse the cache. Changing `--merges`,
 | `--batch-size` | `8` | batch size |
 | `--context-length` | `128` | sequence length |
 | `--emb-dim` / `--n-layers` | `768` / `21` | model width / depth |
-| `--n-heads` / `--n-kv-heads` | `12` / `3` | query / KV heads (GQA) |
+| `--n-heads` / `--n-kv-heads` | `12` / `3` | query / KV heads (GQA; ignored by MLA) |
+| `--kv-lora-rank` | `emb_dim // 4` | MLA KV latent width |
+| `--qk-rope-head-dim` | half a head (even) | MLA decoupled RoPE slice |
 | `--expert-inner-dim` | `3120` | FFN inner width (dense and experts) |
-| `--pos` / `--attn` | `rope` / `gqa` | positional encoding / attention |
+| `--pos` / `--attn` | `rope` / `gqa` | positional encoding / attention (`mha`, `gqa`, `mla`) |
 | `--n-experts` / `--top-k` | `1` / `1` | MoE experts (e.g. `4` / `2`) |
 | `--seed` | `123` | RNG seed |
 | `--out` / `--ckpt` | auto / none | metrics JSON / checkpoint path |
@@ -106,7 +109,15 @@ uv run python src/train.py --attn mha --n-kv-heads 4 --pos learned --out results
 
 # MoE: 4 experts, top-2
 uv run python src/train.py --n-experts 4 --top-k 2 --out results/moe.json
+
+# MLA: compressed KV latent + decoupled RoPE
+uv run python src/train.py --attn mla --out results/mla.json
 ```
+
+MLA keeps `kv_lora_rank + qk_rope_head_dim` values per token per layer instead
+of `2 * n_kv_heads * head_dim`, so its cache is much smaller than GQA's; the
+cost is a rank bottleneck on the KV side. At full rank
+(`kv_lora_rank == n_heads * d_nope`, no RoPE slice) it is exactly MHA.
 
 ## Compare runs
 

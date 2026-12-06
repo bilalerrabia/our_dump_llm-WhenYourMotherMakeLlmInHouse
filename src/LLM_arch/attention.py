@@ -58,6 +58,10 @@ class Attention(nn.Module):
         )
         self.register_buffer("mask", causal_mask, persistent=False)
 
+    def cache_values_per_token(self) -> int:
+        """Key+value values cached per token: one k and one v per KV head dim."""
+        return 2 * self.n_kv_heads * self.head_dim
+
     def forward(self, x: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
         batch, n_tokens, _ = x.shape
         if n_tokens > self.mask.size(0):

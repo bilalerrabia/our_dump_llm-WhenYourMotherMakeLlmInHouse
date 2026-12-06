@@ -1,6 +1,7 @@
 # PLAN — Modernize the mini-GPT: RoPE, GQA/MLA, MoE
 
-Status: phases 0-4 implemented on 2026-12-06; MLA (phase 5) pending.
+Status: phases 0-5 implemented on 2026-12-06 (MLA included); phase 6 tables/docs
+updated as runs land. `results/summary.md` holds the comparisons.
 
 Decisions taken: GQA first (MLA later), PyTorch model only (pure-Python demo untouched),
 small 1000-merge tokenizer for experiments. GQA is now the default attention

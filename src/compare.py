@@ -17,7 +17,8 @@ def load_rows(results_dir: str) -> list[dict]:
                 "run": os.path.basename(path)[:-5],
                 "pos": cfg["pos_encoding"],
                 "attn": cfg["attn_impl"],
-                "kv": cfg["n_kv_heads"],
+                # MLA has no KV heads; its cache footprint shows up in the KV KB column.
+                "kv": "--" if cfg["attn_impl"] == "mla" else cfg["n_kv_heads"],
                 "experts": cfg["n_experts"],
                 "top_k": cfg["top_k"],
                 "val": metrics["final_val_loss"],

@@ -13,13 +13,23 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 ## Modern model stack (canonical: `src/LLM_arch/`)
 - `config.py` — `GPTConfig` dataclass. Validates divisibility, derives `attn_impl`
   from `n_kv_heads` (equal -> mha, fewer -> gqa); `pos_encoding` in {learned, rope};
-  MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`).
+  MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`); MLA fields
+  (`kv_lora_rank` -> `emb_dim // 4`, `qk_rope_head_dim` -> half a head, even).
   Default model is 133.7M: d=768, 21 layers, 12 heads, 3 KV heads, GELU FFN
   inner 3120, vocab 1256; RoPE + GQA. MHA stays available for baselines.
 - `rope.py` — `RotaryEmbedding` (split-half / Llama convention), precomputed cos/sin
   cache, `position_offset` for future KV-cache decoding.
 - `attention.py` — one `Attention` class: `n_kv_heads < n_heads` is GQA (KV expanded
   with `repeat_interleave`), causal mask buffer, RoPE applied to q/k before expansion.
+  `cache_values_per_token()` reports 2 KV values per KV head dim.
+  MLA is available as `attn_impl="mla"` and is the best tiny-scale row (see Results).
+- `mla.py` — `MultiHeadLatentAttention` (phase 5). KV side compressed to one latent
+  `c_kv` (`kv_lora_rank` dims) plus a shared decoupled rotary key
+  (`qk_rope_head_dim`), both up-projected per head; values keep `d_nope` per head and
+  `out_proj` maps `n_heads * d_nope` back to d. Deliberate deviations from
+  DeepSeek-V2: full-rank queries (no `W_dq`/`W_uq`) and no RMSNorm on `c_kv`, which
+  keep the exact MHA reduction test. Cache is `kv_lora_rank + qk_rope_head_dim` per
+  token per layer; `n_kv_heads` is unused.
 - `layers.py` — `LayerNorm`, `GELU` (tanh approximation), dense `FeedForward`.
 - `moe.py` — `Router` (top-k, renormalized), `MoE` (per-expert dispatch + weighted
   combine), `load_balancing_loss` (Switch-style; uniform routing -> 1.0).
@@ -59,9 +69,17 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 - learned PE + MHA: val 6.117, 1.130M params, 512 KB KV cache
 - RoPE + MHA: 6.015, 1.113M params
 - RoPE + GQA (2 KV heads): 6.011, 1.048M params, 256 KB KV cache
+- RoPE + MLA (kv_lora_rank 32, rope slice 16): 5.915, 0.990M params, 96 KB KV cache
 - RoPE + MoE (4 experts, top-2): 6.015, 2.696M total / 1.642M active, aux ~1.0
 Tiny-scale, single-corpus numbers: treat quality deltas as directional, not final.
 A longer default-GQA run (1000 steps) reached val 5.224 (`results/long/`).
+
+MLA is the best row here at both seeds (5.897 / 5.934) with 5.5% fewer parameters
+and a 2.67x smaller cache than GQA — but it is also a 32-dim rank bottleneck on a
+128-dim model, so the margin is not evidence for larger scales. The GQA seed-123
+config was re-run under the current CLI and reproduced 5.9982 / 1,047,808 params /
+262,144 B exactly, so runs are deterministic; tok/s is not comparable across
+sessions (5.1k-11.8k on the same box while other work ran).
 
 ## Conventions / gotchas
 - `Tokenizer.encode()` does one full pass per merge (~600 chars/s with the 15k-merge
@@ -78,7 +96,14 @@ A longer default-GQA run (1000 steps) reached val 5.224 (`results/long/`).
   adding a format is one entry in `corpus.EXTRACTORS` (extraction libs are lazy imports).
 - `--expert-inner-dim` defaults to 3120 regardless of `--emb-dim`, so a tiny smoke
   config still builds a huge FFN (d=32, 1 layer -> 225k params). Set it explicitly
-  when faking small models.
+  when faking small models. The old 200-step table rows used `FeedForward`'s
+  `4*d` default (JSON says `expert_inner_dim: null`), so reproduce them at
+  d=128 with `--expert-inner-dim 512`.
+- MLA ignores `n_kv_heads`; `compare.py` prints `--` in the kv column for it and
+  `kv_cache_bytes()` now sums each module's `cache_values_per_token()`.
+- RoPE is relative: shifting `position_offset` rotates q and k together, so scores
+  (and outputs) are unchanged. Never conclude "RoPE is inert" from that; compare a
+  model with the rope table against the same weights without one.
 - `artifacts/` and `results/` are gitignored generated output.
 - Tests import as `from src.LLM_arch...`; `tests/conftest.py` makes `src` importable.
 - `.env` holds an API key — never commit it.

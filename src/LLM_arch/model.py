@@ -6,8 +6,40 @@ import torch.nn as nn
 from .attention import Attention
 from .config import GPTConfig
 from .layers import FeedForward, LayerNorm
+from .mla import MultiHeadLatentAttention
 from .moe import MoE
 from .rope import RotaryEmbedding
+
+
+def build_attention(
+    cfg: GPTConfig, rope: RotaryEmbedding | None
+) -> Attention | MultiHeadLatentAttention:
+    """Pick the attention module for ``cfg.attn_impl``; one class per structure."""
+    if cfg.attn_impl == "mla":
+        assert cfg.kv_lora_rank is not None and cfg.qk_rope_head_dim is not None, (
+            "MLA widths are derived in GPTConfig.__post_init__"
+        )
+        return MultiHeadLatentAttention(
+            d_in=cfg.emb_dim,
+            d_out=cfg.emb_dim,
+            context_length=cfg.context_length,
+            dropout=cfg.drop_rate,
+            n_heads=cfg.n_heads,
+            kv_lora_rank=cfg.kv_lora_rank,
+            qk_rope_head_dim=cfg.qk_rope_head_dim,
+            qkv_bias=cfg.qkv_bias,
+            rope=rope,
+        )
+    return Attention(
+        d_in=cfg.emb_dim,
+        d_out=cfg.emb_dim,
+        context_length=cfg.context_length,
+        dropout=cfg.drop_rate,
+        n_heads=cfg.n_heads,
+        n_kv_heads=cfg.n_kv_heads,
+        qkv_bias=cfg.qkv_bias,
+        rope=rope,
+    )
 
 
 class TransformerBlock(nn.Module):
@@ -15,16 +47,7 @@ class TransformerBlock(nn.Module):
 
     def __init__(self, cfg: GPTConfig, rope: RotaryEmbedding | None = None):
         super().__init__()
-        self.att = Attention(
-            d_in=cfg.emb_dim,
-            d_out=cfg.emb_dim,
-            context_length=cfg.context_length,
-            dropout=cfg.drop_rate,
-            n_heads=cfg.n_heads,
-            n_kv_heads=cfg.n_kv_heads,
-            qkv_bias=cfg.qkv_bias,
-            rope=rope,
-        )
+        self.att: Attention | MultiHeadLatentAttention = build_attention(cfg, rope)
         if cfg.is_moe:
             self.ff = MoE(
                 emb_dim=cfg.emb_dim,
@@ -61,14 +84,18 @@ class GPTModel(nn.Module):
         self.cfg = cfg
 
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.emb_dim)
+        # MLA rotates only its decoupled slice; MHA/GQA rotate the whole head.
+        self.rope_dim = (
+            (cfg.qk_rope_head_dim or 0) if cfg.attn_impl == "mla" else cfg.head_dim
+        )
         self.pos_emb = (
             nn.Embedding(cfg.context_length, cfg.emb_dim)
             if cfg.pos_encoding == "learned"
             else None
         )
         self.rope = (
-            RotaryEmbedding(cfg.head_dim, cfg.context_length, cfg.rope_base)
-            if cfg.pos_encoding == "rope"
+            RotaryEmbedding(self.rope_dim, cfg.context_length, cfg.rope_base)
+            if cfg.pos_encoding == "rope" and self.rope_dim > 0
             else None
         )
         self.drop_emb = nn.Dropout(cfg.drop_rate)
@@ -141,7 +168,13 @@ def active_param_count(model: nn.Module) -> int:
 
 
 def kv_cache_bytes(model: GPTModel, seq_len: int, bytes_per_value: int = 4) -> int:
-    """Key+value cache size for `seq_len` tokens across all layers (fp32)."""
-    cfg = model.cfg
-    per_layer = 2 * seq_len * cfg.n_kv_heads * cfg.head_dim * bytes_per_value
-    return per_layer * cfg.n_layers
+    """KV-cache size for `seq_len` tokens across all layers (fp32 by default).
+
+    Uses each attention module's own per-token footprint, so MLA is counted as
+    ``kv_lora_rank + qk_rope_head_dim`` and GQA as ``2 * n_kv_heads * head_dim``.
+    """
+    per_layer = sum(
+        seq_len * block.att.cache_values_per_token() * bytes_per_value
+        for block in model.trf_blocks
+    )
+    return int(per_layer)

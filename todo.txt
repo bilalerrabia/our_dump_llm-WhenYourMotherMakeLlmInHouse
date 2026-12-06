@@ -1,3 +1,5 @@
 [x] 1. accept pdfs, md, txt (plus docx/epub) into train data — done in src/corpus.py (make corpus)
-2. get real text into data/ — 441 KB now; 100 MB+ for a real run, so the corpus is still the gate
-3. optional: MLA (PLAN.md phase 5) — last unbuilt architecture axis
+[x] 2. MLA (PLAN.md phase 5) — done in src/LLM_arch/mla.py; tiny-scale best val, 2.67x smaller cache than GQA
+3. get real text into data/ — still 441 KB / 154k tokens; 100 MB+ before a real (137M) run makes sense
+4. 137M run on this box needs ~2.2 GB free RAM (2.5 GB available) and a real tokenizer (pure-Python encode
+   is ~600 chars/s, so 100 MB would take days)
