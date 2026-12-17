@@ -749,6 +749,10 @@ def train_model(
             "tokenizer": tokenizer_desc,
             "steps": int(steps),
             "total_steps_scheduled": int(total_steps_scheduled),
+            "planned_tokens": int(
+                total_steps_scheduled * micro_batch * grad_accum * cfg.context_length
+            ),
+            "eval_every": int(eval_every),
             "tokens_seen": int(tokens_seen),
             "final_val_loss": round(val_loss, 6)
             if math.isfinite(val_loss)

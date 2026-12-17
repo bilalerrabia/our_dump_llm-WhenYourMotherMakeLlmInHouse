@@ -1,0 +1,148 @@
+{
+  "input_seed": 99,
+  "model_seed": 20260101,
+  "variants": {
+    "dense_gqa": {
+      "config": {
+        "attn_impl": "gqa",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "moe_dispatch": "sorted",
+        "n_experts": 1,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qkv_bias": false,
+        "top_k": 1,
+        "vocab_size": 64
+      },
+      "kind": "dense_gqa"
+    },
+    "dense_mha": {
+      "config": {
+        "attn_impl": "mha",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "moe_dispatch": "sorted",
+        "n_experts": 1,
+        "n_heads": 4,
+        "n_kv_heads": 4,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qkv_bias": false,
+        "top_k": 1,
+        "vocab_size": 64
+      },
+      "kind": "dense_mha"
+    },
+    "dense_mla": {
+      "config": {
+        "attn_impl": "mla",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "kv_lora_rank": 8,
+        "moe_dispatch": "sorted",
+        "n_experts": 1,
+        "n_heads": 4,
+        "n_kv_heads": null,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qk_rope_head_dim": 4,
+        "qkv_bias": false,
+        "top_k": 1,
+        "vocab_size": 64
+      },
+      "kind": "dense_mla"
+    },
+    "moe_gqa": {
+      "config": {
+        "attn_impl": "gqa",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "moe_dispatch": "sorted",
+        "n_experts": 4,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qkv_bias": false,
+        "top_k": 2,
+        "vocab_size": 64
+      },
+      "kind": "moe_gqa"
+    },
+    "moe_mha": {
+      "config": {
+        "attn_impl": "mha",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "moe_dispatch": "sorted",
+        "n_experts": 4,
+        "n_heads": 4,
+        "n_kv_heads": 4,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qkv_bias": false,
+        "top_k": 2,
+        "vocab_size": 64
+      },
+      "kind": "moe_mha"
+    },
+    "moe_mla": {
+      "config": {
+        "attn_impl": "mla",
+        "attn_kernel": "sdpa",
+        "aux_loss_coef": 0.01,
+        "context_length": 16,
+        "drop_rate": 0.0,
+        "emb_dim": 32,
+        "expert_inner_dim": 32,
+        "expert_stats": true,
+        "kv_lora_rank": 8,
+        "moe_dispatch": "sorted",
+        "n_experts": 4,
+        "n_heads": 4,
+        "n_kv_heads": null,
+        "n_layers": 2,
+        "norm_type": "rmsnorm",
+        "pos_encoding": "rope",
+        "qk_rope_head_dim": 4,
+        "qkv_bias": false,
+        "top_k": 2,
+        "vocab_size": 64
+      },
+      "kind": "moe_mla"
+    }
+  }
+}
