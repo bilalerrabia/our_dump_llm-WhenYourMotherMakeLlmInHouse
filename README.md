@@ -140,6 +140,47 @@ of `2 * n_kv_heads * head_dim`, so its cache is much smaller than GQA's; the
 cost is a rank bottleneck on the KV side. At full rank
 (`kv_lora_rank == n_heads * d_nope`, no RoPE slice) it is exactly MHA.
 
+## Data preparation (Stage 2, FineWeb-Edu)
+
+Tokenizers stay on 0.x (`tokenizers>=0.19,<1.0`): the 1.x pre-release rework has
+no `trainers`/`ByteLevel`. Decision D1 uses HF `tokenizers` byte-level BPE with
+total vocab **8192 including one EOS special token** `<|endoftext|>` at id
+**8191** (8191 BPE ids + EOS). Dataset names were verified with the `datasets`
+library: `HuggingFaceFW/fineweb-edu`, config `sample-10BT`, split `train`.
+
+```bash
+# 1. Stream 300 MB of FineWeb-Edu, train the tokenizer, print sha256
+python scripts/train_tokenizer.py --out artifacts/tokenizer.json
+
+# 2. Benchmark HF encode_batch vs the repo rank-priority encoder on 10 MB
+python -m src.bench_tokenizer --tokenizer-path artifacts/tokenizer.json \
+  --sample-mb 10 --out results/tokenizer_bench.json
+
+# 3. Prepare 1.3B uint16 train tokens + 10M validation tokens (resumable)
+python -m src.prepare_data --tokenizer-path artifacts/tokenizer.json \
+  --out-dir data_prepared --max-tokens 1300000000 --val-tokens 10000000
+
+# Re-run with a larger --max-tokens to append new train shards while keeping
+# existing train shards and the validation shard byte-identical:
+python -m src.prepare_data --tokenizer-path artifacts/tokenizer.json \
+  --out-dir data_prepared --max-tokens 2600000000 --val-tokens 10000000
+
+# Verify hashes, or copy shards to local disk with sha256 verification:
+python -m src.sharded_data verify --manifest data_prepared/manifest.json
+python -m src.sharded_data copy --manifest data_prepared/manifest.json \
+  --src data_prepared --dst /content/data
+```
+
+`src/data_format.py` holds the manifest schema/hash helpers; `prepare_data`
+appends EOS after every document, splits validation documents deterministically
+by SHA-1 doc-id hash (disjoint from train), writes little-endian uint16 (or
+uint32) shards atomically, and keeps `manifest.json` with shard sha256s and
+resume state. `src/sharded_data.py` exposes `ShardManifest`,
+`MMapShards`, `WindowSampler`, `ShardedBatchLoader` (deterministic
+no-replacement windows, exact `state_dict`/`load_state_dict`, fixed validation
+batches) and `copy_shards_local`. Colab CPU cells are in
+`colab/prepare_data_cells.md`.
+
 ## Compare runs
 
 ```bash
@@ -161,6 +202,10 @@ make    # uv sync + main.py: tokenize -> sliding windows -> embeddings
 - `src/corpus.py` — document ingestion (txt/md/rst/pdf/docx/epub -> text)
 - `src/LLM_arch/` — GPT model, RoPE, GQA/MLA attention, MoE, config, cache presets
 - `src/match_configs.py` — meta-device parameter matching for dense/MoE variants
+- `src` modules: tokenizer/data prep (`scripts/train_tokenizer.py`, `src/hf_tokenizer.py`,
+  `src/bench_tokenizer.py`, `src/data_format.py`, `src/prepare_data.py`,
+  `src/sharded_data.py`)
+- `colab/prepare_data_cells.md` — CPU-only Colab cells for tokenizer + data prep
 - `src/train.py`, `src/compare.py` — training and comparison harness
 - `requirements-colab.txt` — extra Colab dependencies (pip, no uv; uses Colab torch)
 - `PLAN.md` — roadmap; `AGENT.md` — project memory; `results/summary.md` — comparisons

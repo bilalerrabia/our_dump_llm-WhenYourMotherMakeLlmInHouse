@@ -15,6 +15,7 @@ import argparse
 import os
 import sys
 import time
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -152,5 +153,24 @@ def main(argv: list[str] | None = None) -> dict:
     return info
 
 
+def _run_main() -> None:
+    """Run CLI and bypass HF streaming generator cleanup that can hang shutdown."""
+    try:
+        main()
+    except SystemExit as exc:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        os._exit(code)
+    except BaseException:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 if __name__ == "__main__":
-    main()
+    _run_main()

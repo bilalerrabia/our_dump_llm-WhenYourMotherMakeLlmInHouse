@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 import sys
+import time
+import traceback
 from array import array
 from datetime import datetime, timezone
 
@@ -362,6 +364,7 @@ def prepare_dataset(
     tokenizer_adapter=None,
 ) -> dict:
     """Stream, tokenize, shard and manifest. Resumable and idempotent."""
+    started_wall = time.perf_counter()
     out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
     manifest_path = os.path.join(out_dir, MANIFEST_NAME)
@@ -401,6 +404,7 @@ def prepare_dataset(
     docs_seen = 0
     last_doc_id = None
     processed_any = False
+    processed_docs_count = 0
     last_processed_idx = -1
     manifest_dirty = False
 
@@ -485,6 +489,8 @@ def prepare_dataset(
 
     train_committed = int(manifest["train_tokens"])
     val_tokens = int(manifest["val_tokens"])
+    start_train_tokens = int(manifest["train_tokens"])
+    start_val_tokens = int(manifest["val_tokens"])
     train_buffer = _new_buffer(dtype_name)
     val_buffer = _new_buffer(dtype_name)
     if manifest["val_shard"] is not None and val_tokens < target_val:
@@ -581,6 +587,7 @@ def prepare_dataset(
             last_doc_id = doc_id
             last_processed_idx = index
             processed_any = True
+            processed_docs_count += 1
             if len(train_buffer) >= int(args.shard_tokens):
                 commit(index + 1, last_doc_id)
             if (
@@ -594,6 +601,18 @@ def prepare_dataset(
     if processed_any:
         commit(last_processed_idx + 1, last_doc_id)
 
+    elapsed = time.perf_counter() - started_wall
+    new_tokens = (
+        int(manifest["train_tokens"]) + int(manifest["val_tokens"])
+        - start_train_tokens
+        - start_val_tokens
+    )
+    if processed_docs_count:
+        print(
+            f"[prepare] processed {processed_docs_count:,} docs this run | "
+            f"{new_tokens:,} tokens in {elapsed:.2f}s = "
+            f"{new_tokens / max(elapsed, 1e-9):,.1f} tokens/s"
+        )
     if manifest["status"] == "complete":
         print(
             f"[prepare] complete: {manifest['train_tokens']:,} train tokens in "
@@ -655,4 +674,18 @@ def main(argv: list[str] | None = None) -> dict:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as exc:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        os._exit(code)
+    except BaseException:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
