@@ -115,7 +115,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 234 tests.
+- Test: `make test` (`uv run pytest -q`) — 244 tests.
 - Stage 4 inference bench: `python -m src.bench_infer --matching-json
   results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
   --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
@@ -124,7 +124,13 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   --infer-json results/infer_bench.json --out-md results/summary.md
   --out-tex results/summary.tex --out-dir results/figures`.
 - CPU tiny suite: `python scripts/stage4_cpu_suite.py` (writes results/stage4_cpu).
-- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb).
+- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb);
+  supports `--lr/--lr-min-frac/--warmup-steps/--sync-keep-last/--sync-max-gb`
+  pass-through, `--sweep-presets/--sweep-seeds`, `--run-order`, and prints per-run
+  + total Drive bytes at the end.
+- Cleanup completed Drive run: `python scripts/cleanup_run.py --drive-run-dir DIR
+  [--dry-run]` (refuses unless `summary.json` status == complete; deletes only
+  `step_*.pt`, keeps `best.pt`, summary, metrics, latest.json).
 - Train: `make train` or the example above. Compare: `make compare`.
 - Tokenizer (D1): `python scripts/train_tokenizer.py --out artifacts/tokenizer.json`
   (HF byte-level BPE, total vocab 8192 incl EOS `<|endoftext|>` at id 8191,
