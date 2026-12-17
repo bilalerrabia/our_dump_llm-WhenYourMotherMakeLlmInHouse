@@ -44,7 +44,7 @@ from src.LLM_arch.model import (
 from src.LLM_arch.moe import stats_to_json as moe_stats_to_json
 from src.corpus import load_corpus
 from src.logging_utils import JSONLLogger, MetricsState, write_summary_atomic
-from src.sharded_data import ShardedBatchLoader, ShardManifest
+from src.sharded_data import ChunkedBatchLoader, ShardedBatchLoader, ShardManifest
 from src.tokenizer import Tokenizer
 
 _UTC = timezone.utc
@@ -1307,6 +1307,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Sharded data loader.
     parser.add_argument("--data-manifest", default=None)
+    parser.add_argument(
+        "--data-manifests",
+        default=None,
+        help="comma-separated ordered chunk manifests for ChunkedBatchLoader",
+    )
     parser.add_argument("--verify-shards", action="store_true", default=True)
     parser.add_argument("--no-verify-shards", dest="verify_shards", action="store_false")
 
@@ -1412,7 +1417,40 @@ def main(argv: list[str] | None = None) -> None:
     vocab_size = None
     data_loader_arg = None
 
-    if args.data_manifest:
+    if getattr(args, "data_manifests", None):
+        if args.data_manifest:
+            raise SystemExit("pass either --data-manifest or --data-manifests, not both")
+        chunk_paths = [p.strip() for p in args.data_manifests.split(",") if p.strip()]
+        if not chunk_paths:
+            raise SystemExit("--data-manifests is empty")
+        chunk_manifests = [
+            ShardManifest.from_file(path, verify=args.verify_shards)
+            for path in chunk_paths
+        ]
+        vocab_size = chunk_manifests[0].vocab_size
+        grad_accum = derive_grad_accum(
+            micro_batch,
+            args.grad_accum,
+            args.global_batch_tokens,
+            args.context_length,
+        )
+        loader = ChunkedBatchLoader(
+            chunk_manifests,
+            context_length=args.context_length,
+            micro_batch=micro_batch,
+            grad_accum=grad_accum,
+            seed=data_seed,
+            verify=False,
+        )
+        manifest_hash = loader.manifest_hash
+        first_manifest = chunk_manifests[0].data
+        tokenizer_hash = first_manifest.get("tokenizer_hash")
+        dataset_desc = (
+            f"{first_manifest.get('dataset')}:{first_manifest.get('dataset_config')}"
+        )
+        tokenizer_desc = first_manifest.get("tokenizer", "hf")
+        data_loader_arg = loader
+    elif args.data_manifest:
         manifest = ShardManifest.from_file(
             args.data_manifest, verify=args.verify_shards
         )

@@ -35,6 +35,7 @@ from src.data_format import (
     DTYPE_NAMES,
     FORMAT_VERSION,
     MANIFEST_NAME,
+    atomic_write_bytes,
     atomic_write_json,
     dtype_itemsize,
     numpy_dtype,
@@ -267,11 +268,11 @@ def get_tokenizer(
 # --- document streaming ------------------------------------------------------
 
 
-def _extract_document(record, index: int) -> tuple[str, str]:
+def _extract_document(record, index: int, text_field: str = "text") -> tuple[str, str]:
     if isinstance(record, dict):
-        text = record.get("text")
+        text = record.get(text_field)
         if text is None:
-            raise ValueError(f"document {index} has no 'text' field")
+            raise ValueError(f"document {index} has no {text_field!r} field")
         doc_id = record.get("id") or record.get("url") or f"doc-{index}"
         return str(doc_id), str(text)
     if isinstance(record, (tuple, list)) and len(record) == 2:
@@ -287,14 +288,16 @@ def iter_documents(
     skip_docs: int = 0,
     *,
     documents=None,
+    text_field: str | None = None,
 ):
     """Yield ``(index, doc_id, text)`` starting at original index ``skip_docs``."""
     skip_docs = max(0, int(skip_docs))
+    field = text_field or dataset_spec.get("text_field", "text")
     if documents is not None:
         for index, record in enumerate(documents):
             if index < skip_docs:
                 continue
-            doc_id, text = _extract_document(record, index)
+            doc_id, text = _extract_document(record, index, field)
             yield index, doc_id, text
         return
 
@@ -321,7 +324,7 @@ def iter_documents(
             stream = iterator
             index = skip_docs
     for record in stream:
-        doc_id, text = _extract_document(record, index)
+        doc_id, text = _extract_document(record, index, field)
         yield index, doc_id, text
         index += 1
 
@@ -343,6 +346,9 @@ def _batched_docs(iterator, limit_docs: int | None, batch_size: int):
 
 
 def _manifest_compat_fields(args, adapter, dtype_name: str) -> dict:
+    shard_range = getattr(args, "shard_range", None)
+    if shard_range is not None:
+        shard_range = [int(shard_range[0]), int(shard_range[1])]
     return {
         "format_version": FORMAT_VERSION,
         "dtype": dtype_name,
@@ -354,7 +360,47 @@ def _manifest_compat_fields(args, adapter, dtype_name: str) -> dict:
         "dataset_config": args.dataset_config,
         "split": args.split,
         "seed": args.seed,
+        "text_field": getattr(args, "text_field", "text"),
+        "document_offset": int(getattr(args, "skip_docs", 0) or 0),
+        "val_fixed": bool(getattr(args, "val_from", None)),
+        "val_hash_rate": float(
+            getattr(args, "val_hash_rate", DEFAULT_VAL_HASH_RATE)
+        ),
+        "shard_range": shard_range,
     }
+
+
+def _load_fixed_val_source(val_from: str) -> tuple[dict, str]:
+    """Read a previously prepared manifest's validation shard entry + path."""
+    source = os.path.abspath(val_from)
+    if os.path.isdir(source):
+        manifest_path = os.path.join(source, MANIFEST_NAME)
+        source_dir = source
+    else:
+        manifest_path = source
+        source_dir = os.path.dirname(source) or "."
+    source_manifest = read_manifest(manifest_path)
+    entry = source_manifest.get("val_shard")
+    if entry is None:
+        raise ValueError(
+            f"val source {val_from!r} has no validation shard to reuse"
+        )
+    source_val_path = os.path.join(source_dir, entry["path"])
+    if not os.path.isfile(source_val_path):
+        raise FileNotFoundError(
+            f"missing validation shard {source_val_path} referenced by {val_from!r}"
+        )
+    actual_size = os.path.getsize(source_val_path)
+    if actual_size != entry["bytes"]:
+        raise ValueError(
+            f"val source {source_val_path} size {actual_size} != manifest bytes "
+            f"{entry['bytes']}"
+        )
+    if sha256_file(source_val_path) != entry["sha256"]:
+        raise ValueError(
+            f"val source {source_val_path} sha256 mismatch with its manifest"
+        )
+    return entry, source_val_path
 
 
 def prepare_dataset(
@@ -388,6 +434,18 @@ def prepare_dataset(
     dtype_name = resolve_dtype(args.dtype, vocab_size)
     compat = _manifest_compat_fields(args, adapter, dtype_name)
 
+    val_from = getattr(args, "val_from", None)
+    val_from_entry = None
+    val_from_path = None
+    if val_from:
+        val_from_entry, val_from_path = _load_fixed_val_source(val_from)
+        if val_from_entry["tokens"] * dtype_itemsize(dtype_name) != val_from_entry[
+            "bytes"
+        ]:
+            raise ValueError(
+                "fixed validation shard dtype/bytes do not match this run"
+            )
+
     existing = os.path.exists(manifest_path)
     if existing and args.overwrite:
         for name in os.listdir(out_dir):
@@ -400,8 +458,17 @@ def prepare_dataset(
         )
 
     target_val = int(args.val_tokens)
+    if val_from_entry is not None and not existing:
+        target_val = int(val_from_entry["tokens"])
     target_train = int(args.max_tokens)
-    docs_seen = 0
+    shard_range = getattr(args, "shard_range", None)
+    shard_start = 0
+    shard_end = None
+    if shard_range is not None:
+        shard_start, shard_end = int(shard_range[0]), int(shard_range[1])
+        range_cap = (shard_end - shard_start) * int(args.shard_tokens)
+        target_train = min(target_train, range_cap)
+    docs_seen = int(getattr(args, "skip_docs", 0) or 0)
     last_doc_id = None
     processed_any = False
     processed_docs_count = 0
@@ -422,6 +489,16 @@ def prepare_dataset(
             )
             raise ValueError(f"manifest mismatch (use --overwrite to rebuild): {detail}")
         verify_manifest_files(manifest, out_dir)
+        if val_from_entry is not None:
+            existing_val = manifest.get("val_shard")
+            if existing_val is None or (
+                existing_val.get("tokens") != val_from_entry["tokens"]
+                or existing_val.get("sha256") != val_from_entry["sha256"]
+            ):
+                raise ValueError(
+                    "fixed validation source does not match existing manifest "
+                    "val_shard"
+                )
         target_val = int(manifest.get("target_val_tokens", manifest["val_tokens"]))
         if int(args.val_tokens) != target_val:
             print(
@@ -470,7 +547,7 @@ def prepare_dataset(
             "val_shard": None,
             "status": "in_progress",
             "resume_state": {
-                "docs_seen": 0,
+                "docs_seen": docs_seen,
                 "last_doc_id": None,
                 "train_tokens": 0,
                 "val_tokens": 0,
@@ -478,9 +555,27 @@ def prepare_dataset(
             "created_at": _now(),
             "updated_at": _now(),
         }
+        if val_from_entry is not None:
+            dst_val = os.path.join(out_dir, "val.bin")
+            with open(val_from_path, "rb") as handle:
+                atomic_write_bytes(dst_val, handle.read())
+            manifest["val_shard"] = {
+                "path": "val.bin",
+                "tokens": int(val_from_entry["tokens"]),
+                "bytes": int(val_from_entry["bytes"]),
+                "sha256": val_from_entry["sha256"],
+            }
+            manifest["val_tokens"] = int(val_from_entry["tokens"])
+            manifest["resume_state"]["val_tokens"] = int(val_from_entry["tokens"])
         validate_manifest(manifest)
         atomic_write_json(manifest_path, manifest)
         print(f"[prepare] starting fresh manifest -> {manifest_path}")
+        if val_from_entry is not None:
+            print(
+                f"[prepare] reusing fixed validation shard "
+                f"({val_from_entry['tokens']:,} tokens, sha256 "
+                f"{val_from_entry['sha256'][:12]}...) from {val_from}"
+            )
 
     if manifest_dirty:
         manifest["updated_at"] = _now()
@@ -505,7 +600,12 @@ def prepare_dataset(
         nonlocal train_buffer, train_committed, val_dirty
         wrote = False
         if len(train_buffer) > 0:
-            index = len(manifest["shards"])
+            index = shard_start + len(manifest["shards"])
+            if shard_end is not None and index >= shard_end:
+                raise ValueError(
+                    f"shard range [{shard_start}, {shard_end}) exhausted; "
+                    "lower --max-tokens or widen --shard-range"
+                )
             rel = f"train_{index:04d}.bin"
             meta = write_shard(os.path.join(out_dir, rel), train_buffer, dtype_name)
             manifest["shards"].append({"path": rel, **meta})
@@ -556,10 +656,15 @@ def prepare_dataset(
         "dataset": args.dataset,
         "dataset_config": args.dataset_config,
         "split": args.split,
+        "text_field": getattr(args, "text_field", "text"),
     }
-    iterator = iter_documents(spec, docs_seen, documents=documents)
+    iterator = iter_documents(
+        spec, docs_seen, documents=documents, text_field=spec["text_field"]
+    )
     doc_batch = max(1, int(getattr(args, "doc_batch", 1024)))
     reached = False
+    val_hash_rate = float(getattr(args, "val_hash_rate", DEFAULT_VAL_HASH_RATE))
+    fixed_val = bool(val_from_entry is not None or manifest.get("val_fixed"))
     for batch in _batched_docs(iterator, getattr(args, "limit_docs", None), doc_batch):
         texts = [record[2] for record in batch]
         encoded_batch = adapter.encode_batch(texts)
@@ -575,19 +680,21 @@ def prepare_dataset(
                         f"outside vocab_size {vocab_size} for document {doc_id!r}"
                     )
             ids.append(adapter.eos_id)
-            if val_tokens < target_val and assign_split(
-                doc_id, float(getattr(args, "val_hash_rate", DEFAULT_VAL_HASH_RATE))
-            ) == "val":
-                val_buffer.extend(ids)
-                val_tokens += len(ids)
-                val_dirty = True
-            else:
-                if train_committed + len(train_buffer) < target_train:
-                    train_buffer.extend(ids)
+            is_val_doc = assign_split(doc_id, val_hash_rate) == "val"
             last_doc_id = doc_id
             last_processed_idx = index
             processed_any = True
-            processed_docs_count += 1
+            if is_val_doc:
+                # Doc-hash validation documents never enter train. With
+                # val_from the fixed validation shard is reused as-is.
+                if not fixed_val and val_tokens < target_val:
+                    val_buffer.extend(ids)
+                    val_tokens += len(ids)
+                    val_dirty = True
+            else:
+                processed_docs_count += 1
+                if train_committed + len(train_buffer) < target_train:
+                    train_buffer.extend(ids)
             if len(train_buffer) >= int(args.shard_tokens):
                 commit(index + 1, last_doc_id)
             if (
@@ -628,17 +735,63 @@ def prepare_dataset(
     return manifest
 
 
+def parse_shard_range(text: str) -> list[int]:
+    parts = str(text).replace("-", ":").split(":")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("shard range must be START:END (or START-END)")
+    try:
+        start, end = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("shard range bounds must be integers") from exc
+    if start < 0 or end <= start:
+        raise argparse.ArgumentTypeError("shard range requires 0 <= START < END")
+    return [start, end]
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
-    parser.add_argument("--dataset-config", default="sample-10BT")
+    parser.add_argument(
+        "--dataset-config", "--config", dest="dataset_config", default="sample-10BT"
+    )
+    parser.add_argument(
+        "--text-field",
+        default="text",
+        help="record field containing document text (default: text)",
+    )
     parser.add_argument("--split", default="train")
     parser.add_argument(
         "--out-dir", default="/content/drive/MyDrive/our_llm/data"
     )
-    parser.add_argument("--max-tokens", type=int, default=2_600_000_000)
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=1_300_000_000,
+        help="token budget for this chunk/run (default: 1.3B ≈ 2.6 GB fp16)",
+    )
     parser.add_argument("--val-tokens", type=int, default=10_000_000)
     parser.add_argument("--shard-tokens", type=int, default=100_000_000)
+    parser.add_argument(
+        "--skip-docs",
+        type=int,
+        default=0,
+        help="skip this many documents from the dataset before chunk 0 (chunked prep)",
+    )
+    parser.add_argument(
+        "--val-from",
+        default=None,
+        help=(
+            "reuse the fixed validation shard from an earlier prepared chunk dir "
+            "(or manifest.json); val docs in this chunk are excluded from train"
+        ),
+    )
+    parser.add_argument(
+        "--shard-range",
+        type=parse_shard_range,
+        default=None,
+        metavar="START:END",
+        help="write only global train shards START..END-1 for this chunk",
+    )
     parser.add_argument(
         "--tokenizer", choices=["hf", "repo-bpe", "tiktoken"], default="hf"
     )
