@@ -509,6 +509,40 @@ def test_vocab_over_65535_selects_uint32_and_uint16_raises(tmp_path):
         prepare_dataset(args_bad, documents=docs, tokenizer_adapter=_FakeWideTokenizer())
 
 
+def test_prepared_manifest_loads_with_sharded_loader(
+    tmp_path, tiny_tokenizer_path, tiny_tokenizer
+):
+    from src.sharded_data import ShardManifest, ShardedBatchLoader
+
+    docs = [
+        {"id": f"loader-{i}", "text": ("hello world loader integration " * 8) + f" {i}"}
+        for i in range(8)
+    ]
+    args = _args(
+        tmp_path,
+        tiny_tokenizer_path,
+        val_tokens=10**9,
+        max_tokens=10**9,
+        val_hash_rate=0.5,
+        shard_tokens=120,
+        doc_batch=2,
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_dict = prepare_dataset(args, documents=docs)
+    manifest = ShardManifest.from_file(str(manifest_path))
+    assert manifest.manifest_hash == compute_manifest_hash(manifest_dict)
+    loader = ShardedBatchLoader(
+        manifest, context_length=8, micro_batch=2, grad_accum=2, seed=123
+    )
+    assert loader.total_windows > 0 and loader.val_total_windows > 0
+    step = loader.next_optimizer_step()
+    assert len(step) == 2
+    for inputs, targets in step:
+        assert inputs.shape == targets.shape == (2, 8)
+    x, y = loader.next_val_batch()
+    assert x.shape == y.shape == (2, 8)
+
+
 def test_iter_documents_skip_and_limit(tmp_path, tiny_tokenizer_path):
     docs = [{"id": f"d{i}", "text": f"text {i}"} for i in range(5)]
     spec = {"dataset": "synthetic", "dataset_config": "x", "split": "train"}

@@ -55,9 +55,9 @@ def test_default_model_uses_rmsnorm_and_layernorm_ablation_counts():
 
 
 def test_norm_cli_flag_propagates_and_validates():
-    args = parse_args(["--norm", "layernorm"])
+    args = parse_args(["--norm", "layernorm", "--attn", "gqa", "--n-kv-heads", "3"])
     cfg = build_config(args, vocab_size=64)
     assert cfg.norm_type == "layernorm"
 
-    args_default = parse_args([])
+    args_default = parse_args(["--attn", "gqa", "--n-kv-heads", "3"])
     assert build_config(args_default, vocab_size=64).norm_type == "rmsnorm"
