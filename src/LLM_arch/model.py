@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from .attention import Attention
+from .cache import KVCache
 from .config import GPTConfig
 from .layers import FeedForward, make_norm
 from .mla import MultiHeadLatentAttention
@@ -66,10 +67,18 @@ class TransformerBlock(nn.Module):
         self.norm2 = make_norm(cfg.emb_dim, cfg.norm_type)
         self.drop_shortcut = nn.Dropout(cfg.drop_rate)
 
-    def forward(self, x: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_offset: int = 0,
+        cache=None,
+        absorbed: bool = False,
+    ) -> torch.Tensor:
         shortcut = x
         x = self.norm1(x)
-        x = self.att(x, position_offset)
+        x = self.att(
+            x, position_offset, cache=cache, absorbed=absorbed
+        )
         x = self.drop_shortcut(x)
         x = x + shortcut
 
@@ -93,13 +102,16 @@ class GPTModel(nn.Module):
         self.rope_dim = (
             (cfg.qk_rope_head_dim or 0) if cfg.attn_impl == "mla" else cfg.head_dim
         )
+        self.max_seq_len = max(
+            cfg.context_length, cfg.rope_max_len or 0
+        )
         self.pos_emb = (
             nn.Embedding(cfg.context_length, cfg.emb_dim)
             if cfg.pos_encoding == "learned"
             else None
         )
         self.rope = (
-            RotaryEmbedding(self.rope_dim, cfg.context_length, cfg.rope_base)
+            RotaryEmbedding(self.rope_dim, self.max_seq_len, cfg.rope_base)
             if cfg.pos_encoding == "rope" and self.rope_dim > 0
             else None
         )
@@ -125,12 +137,33 @@ class GPTModel(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, in_idx: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        in_idx: torch.Tensor,
+        position_offset: int = 0,
+        cache: KVCache | None = None,
+        use_cache: bool = False,
+        absorbed: bool = False,
+    ) -> torch.Tensor:
         batch, n_tokens = in_idx.shape
-        if position_offset + n_tokens > self.cfg.context_length:
+        if use_cache and cache is None:
+            cache = KVCache(
+                self.cfg,
+                batch,
+                self.max_seq_len,
+                dtype=torch.float32,
+                device=in_idx.device,
+            )
+        if self.pos_emb is not None and position_offset + n_tokens > self.cfg.context_length:
             raise ValueError(
                 f"positions [{position_offset}, {position_offset + n_tokens}) "
                 f"exceed context_length {self.cfg.context_length}"
+            )
+        if position_offset + n_tokens > self.max_seq_len:
+            raise ValueError(
+                f"positions [{position_offset}, {position_offset + n_tokens}) "
+                f"exceed context_length {self.cfg.context_length} "
+                f"(inference rope_max_len {self.max_seq_len})"
             )
 
         x = self.tok_emb(in_idx)
@@ -146,7 +179,10 @@ class GPTModel(nn.Module):
         moe_stats: list[dict] = []
         backends: list[str] = []
         for layer_idx, block in enumerate(self.trf_blocks):
-            x = block(x, position_offset)
+            layer_cache = cache.layer(layer_idx) if cache is not None else None
+            x = block(
+                x, position_offset, cache=layer_cache, absorbed=absorbed
+            )
             backends.append(getattr(block.att, "last_backend", "unset"))
             if isinstance(block.ff, MoE):
                 aux = block.ff.last_aux_loss

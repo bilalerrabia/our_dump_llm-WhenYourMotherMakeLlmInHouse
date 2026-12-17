@@ -33,6 +33,7 @@ def _manual_attention(
     *,
     is_causal: bool,
     dropout_p: float,
+    attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     n_q = q.size(-2)
     n_k = k.size(-2)
@@ -43,6 +44,8 @@ def _manual_attention(
         k = k.repeat_interleave(group, dim=1)
         v = v.repeat_interleave(group, dim=1)
     scores = (q @ k.transpose(-2, -1)) / math.sqrt(q.size(-1))
+    if attn_mask is not None:
+        scores = scores + attn_mask
     if is_causal:
         mask = torch.ones(n_q, n_k, dtype=torch.bool, device=q.device).triu(
             diagonal=1
@@ -54,8 +57,15 @@ def _manual_attention(
     return weights @ v
 
 
-def _call_sdpa(q, k, v, *, is_causal, dropout_p, enable_gqa):
-    kwargs = {"is_causal": is_causal, "dropout_p": dropout_p}
+def _call_sdpa(
+    q, k, v, *, is_causal, dropout_p, enable_gqa, attn_mask=None
+):
+    kwargs = {
+        "is_causal": bool(is_causal) and attn_mask is None,
+        "dropout_p": dropout_p,
+    }
+    if attn_mask is not None:
+        kwargs["attn_mask"] = attn_mask
     if enable_gqa:
         return F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
     return F.scaled_dot_product_attention(q, k, v, **kwargs)
@@ -69,12 +79,15 @@ def sdpa_attention(
     dropout_p: float = 0.0,
     enable_gqa: bool = False,
     kernel: str = "sdpa",
+    attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute attention for MHA/GQA/MLA; records the backend in LAST_BACKEND."""
     global LAST_BACKEND
     if kernel == "manual":
         LAST_BACKEND = "manual"
-        return _manual_attention(q, k, v, is_causal=is_causal, dropout_p=dropout_p)
+        return _manual_attention(
+            q, k, v, is_causal=is_causal, dropout_p=dropout_p, attn_mask=attn_mask
+        )
     if kernel != "sdpa":
         raise ValueError(f"unknown attention kernel {kernel!r}; use sdpa or manual")
 
@@ -87,7 +100,13 @@ def sdpa_attention(
     if gqa_needed:
         try:
             out = _call_sdpa(
-                q, k, v, is_causal=is_causal, dropout_p=dropout_p, enable_gqa=True
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+                dropout_p=dropout_p,
+                enable_gqa=True,
+                attn_mask=attn_mask,
             )
             LAST_BACKEND = "sdpa_enable_gqa"
             return out
@@ -104,19 +123,26 @@ def sdpa_attention(
                 is_causal=is_causal,
                 dropout_p=dropout_p,
                 enable_gqa=False,
+                attn_mask=attn_mask,
             )
             LAST_BACKEND = "sdpa_gqa_repeat_fallback"
             return out
         except RuntimeError:
             LAST_BACKEND = "manual_fallback"
             return _manual_attention(
-                q, k, v, is_causal=is_causal, dropout_p=dropout_p
+                q, k, v, is_causal=is_causal, dropout_p=dropout_p, attn_mask=attn_mask
             )
 
     # MHA/MLA: native call first.
     try:
         out = _call_sdpa(
-            q, k, v, is_causal=is_causal, dropout_p=dropout_p, enable_gqa=False
+            q,
+            k,
+            v,
+            is_causal=is_causal,
+            dropout_p=dropout_p,
+            enable_gqa=False,
+            attn_mask=attn_mask,
         )
         LAST_BACKEND = "sdpa"
         return out
@@ -134,10 +160,13 @@ def sdpa_attention(
                     is_causal=is_causal,
                     dropout_p=dropout_p,
                     enable_gqa=False,
+                    attn_mask=attn_mask,
                 )
                 LAST_BACKEND = "sdpa_pad_v_fallback"
                 return out[..., :v_dim]
             except RuntimeError:
                 pass
         LAST_BACKEND = "manual_fallback"
-        return _manual_attention(q, k, v, is_causal=is_causal, dropout_p=dropout_p)
+        return _manual_attention(
+            q, k, v, is_causal=is_causal, dropout_p=dropout_p, attn_mask=attn_mask
+        )

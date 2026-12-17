@@ -38,6 +38,7 @@ class GPTConfig:
     expert_inner_dim: int | None = 3120
     moe_dispatch: str = "sorted"  # "sorted" | "loop"
     expert_stats: bool = True
+    rope_max_len: int | None = None  # inference length; None -> context_length
 
     def __post_init__(self) -> None:
         if self.attn_impl not in {"mha", "gqa", "mla"}:
@@ -110,6 +111,8 @@ class GPTConfig:
             raise ValueError("top_k must be in [1, n_experts]")
         if self.expert_inner_dim is not None and self.expert_inner_dim < 1:
             raise ValueError("expert_inner_dim must be >= 1")
+        if self.rope_max_len is not None and self.rope_max_len < 1:
+            raise ValueError("rope_max_len must be >= 1 when set")
 
     @property
     def head_dim(self) -> int:

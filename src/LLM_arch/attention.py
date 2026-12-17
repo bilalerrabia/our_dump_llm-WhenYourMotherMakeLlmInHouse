@@ -4,6 +4,10 @@ One class covers the three variants:
   n_kv_heads == n_heads  -> multi-head attention (MHA)
   n_kv_heads <  n_heads  -> grouped-query attention (GQA)
   n_kv_heads == 1        -> multi-query attention (MQA)
+
+The non-cache forward path is the frozen training forward. The optional cache
+path (separate branch, used only for inference) stores post-RoPE K/V at the
+``n_kv`` heads (never the repeated K/V).
 """
 
 import math
@@ -13,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import sdpa as sdpa_ops
+from .cache import append_cache_tensor, causal_mask_for
 from .rope import RotaryEmbedding
 
 
@@ -68,9 +73,53 @@ class Attention(nn.Module):
         """Key+value values cached per token: one k and one v per KV head dim."""
         return 2 * self.n_kv_heads * self.head_dim
 
-    def forward(self, x: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
+    def _attend_cached(
+        self,
+        q: torch.Tensor,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        cache,
+        position_offset: int,
+    ) -> torch.Tensor:
+        batch, n_tokens = q.size(0), q.size(2)
+        use_causal, attn_mask = causal_mask_for(
+            n_tokens, cache.length + n_tokens, position_offset, q.device, q.dtype
+        )
+        k_cached = append_cache_tensor(
+            cache, "k", k_new, dim=2, n_tokens=n_tokens
+        )
+        v_cached = append_cache_tensor(
+            cache, "v", v_new, dim=2, n_tokens=n_tokens
+        )
+        cache.length += n_tokens
+        k_all = k_cached.to(q.dtype)
+        v_all = v_cached.to(q.dtype)
+        dropout_p = self.dropout.p if self.training else 0.0
+        context = sdpa_ops.sdpa_attention(
+            q,
+            k_all,
+            v_all,
+            is_causal=use_causal,
+            dropout_p=dropout_p,
+            enable_gqa=self.n_kv_heads != self.n_heads,
+            kernel=self.attn_kernel,
+            attn_mask=attn_mask,
+        )
+        self.last_backend = sdpa_ops.LAST_BACKEND
+        return context
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        position_offset: int = 0,
+        cache=None,
+        use_cache: bool = False,
+        absorbed: bool = False,
+    ) -> torch.Tensor:
+        if cache is None and use_cache:
+            raise ValueError("use_cache=True requires a layer KVCache")
         batch, n_tokens, _ = x.shape
-        if n_tokens > self.mask.size(0):
+        if cache is None and n_tokens > self.mask.size(0):
             raise ValueError(
                 f"sequence length {n_tokens} exceeds context_length {self.mask.size(0)}"
             )
@@ -84,17 +133,20 @@ class Attention(nn.Module):
         if self.rope is not None:
             q, k = self.rope(q, k, position_offset)
 
-        dropout_p = self.dropout.p if self.training else 0.0
-        context = sdpa_ops.sdpa_attention(
-            q,
-            k,
-            v,
-            is_causal=True,
-            dropout_p=dropout_p,
-            enable_gqa=self.n_kv_heads != self.n_heads,
-            kernel=self.attn_kernel,
-        )
-        self.last_backend = sdpa_ops.LAST_BACKEND
+        if cache is not None:
+            context = self._attend_cached(q, k, v, cache, position_offset)
+        else:
+            dropout_p = self.dropout.p if self.training else 0.0
+            context = sdpa_ops.sdpa_attention(
+                q,
+                k,
+                v,
+                is_causal=True,
+                dropout_p=dropout_p,
+                enable_gqa=self.n_kv_heads != self.n_heads,
+                kernel=self.attn_kernel,
+            )
+            self.last_backend = sdpa_ops.LAST_BACKEND
         context = context.transpose(1, 2).contiguous()
         context = context.view(batch, n_tokens, self.d_out)
         return self.out_proj(context)
