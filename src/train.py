@@ -33,6 +33,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from src import checkpoint as ckpt_ops
+from src import drive_sync
 from src.LLM_arch.config import GPTConfig
 from src.LLM_arch.model import (
     GPTModel,
@@ -483,6 +484,9 @@ def train_model(
     save_at_end: bool = True,
     stop_step: int | None = None,
     total_tokens: int | None = None,
+    sync_dir: str | None = None,
+    sync_keep_last: int = drive_sync.DEFAULT_SYNC_KEEP_LAST,
+    sync_max_bytes: int = drive_sync.DEFAULT_SYNC_MAX_BYTES,
 ) -> tuple[dict, GPTModel]:
     if device is None:
         device = torch.device("cpu")
@@ -597,9 +601,26 @@ def train_model(
     if resume not in {"none", None}:
         resume_path: str | None = None
         if resume == "auto":
-            search_dir = run_dir or ckpt_dir
-            if search_dir is not None:
-                resume_path = ckpt_ops.find_latest(search_dir)
+            if sync_dir is not None:
+                restored = drive_sync.restore_checkpoint_from_sync(
+                    run_dir or ckpt_dir,
+                    ckpt_dir,
+                    sync_dir,
+                    metrics_jsonl=metrics_jsonl,
+                    summary_json=summary_json,
+                )
+                if restored is not None:
+                    resume_path = restored["path"]
+                    if restored["source"] == "sync":
+                        print(
+                            f"[sync] restored checkpoint step {restored['step']} "
+                            f"from {sync_dir} (metrics={restored['restored_metrics']}, "
+                            f"summary={restored['restored_summary']})"
+                        )
+            if resume_path is None:
+                search_dir = run_dir or ckpt_dir
+                if search_dir is not None:
+                    resume_path = ckpt_ops.find_latest(search_dir)
             if resume_path is None:
                 print("[resume] no checkpoint found; starting fresh")
         else:
@@ -653,6 +674,8 @@ def train_model(
                     micro_batch = data_loader.micro_batch
                     grad_accum = data_loader.grad_accum
                 data_loader.load_state_dict(data_state)
+            if data_loader is None and state.get("generator_state") is not None:
+                generator.set_state(state["generator_state"])
             start_step = int(state["step"])
             if start_step > steps:
                 raise ValueError(
@@ -672,6 +695,21 @@ def train_model(
             )
             last_eval_step = int(state.get("last_eval_step", start_step))
             last_eval_tokens = int(state.get("last_eval_tokens", tokens_seen))
+            interval_state = state.get("interval_state") or {}
+            if interval_state:
+                interval_steps = int(interval_state.get("steps", 0))
+                interval_tokens = int(interval_state.get("tokens", 0))
+                interval_train_time = float(interval_state.get("train_time_s", 0.0))
+                interval_ce_sum = float(interval_state.get("ce_sum", 0.0))
+                interval_aux_sum = float(interval_state.get("aux_sum", 0.0))
+                interval_aux_count = int(interval_state.get("aux_count", 0))
+                interval_grad_sum = float(interval_state.get("grad_sum", 0.0))
+                interval_nonfinite_grads = int(
+                    interval_state.get("nonfinite_grads", 0)
+                )
+                interval_checkpoint_time = float(
+                    interval_state.get("checkpoint_time_s", 0.0)
+                )
             checkpoint_path_latest = resume_path
             print(
                 f"[resume] loaded {resume_path} at step {start_step}/{total_steps_scheduled} "
@@ -691,6 +729,9 @@ def train_model(
             "tokens_seen": int(tokens_seen),
             "best_val_loss": best_val_loss,
             "data_state": data_loader.state_dict() if data_loader is not None else None,
+            "generator_state": (
+                generator.get_state() if data_loader is None else None
+            ),
             "total_steps": int(total_steps_scheduled),
             "train_time_s": float(metrics_state.train_time_s),
             "eval_time_s": float(metrics_state.eval_time_s),
@@ -702,6 +743,17 @@ def train_model(
             "val_curve": list(val_curve),
             "last_eval_step": int(last_eval_step),
             "last_eval_tokens": int(last_eval_tokens),
+            "interval_state": {
+                "steps": int(interval_steps),
+                "tokens": int(interval_tokens),
+                "train_time_s": float(interval_train_time),
+                "ce_sum": float(interval_ce_sum),
+                "aux_sum": float(interval_aux_sum),
+                "aux_count": int(interval_aux_count),
+                "grad_sum": float(interval_grad_sum),
+                "nonfinite_grads": int(interval_nonfinite_grads),
+                "checkpoint_time_s": float(interval_checkpoint_time),
+            },
             "tokenizer_hash": tokenizer_hash,
             "manifest_hash": manifest_hash,
             "dataset": dataset_desc,
@@ -712,6 +764,16 @@ def train_model(
             "timestamp": _now(),
         }
 
+    def _metrics_offset() -> int | None:
+        if metrics_jsonl and os.path.isfile(metrics_jsonl):
+            return os.path.getsize(metrics_jsonl)
+        return None
+
+    def _sync_logs() -> None:
+        if sync_dir is None:
+            return
+        drive_sync.sync_logs(sync_dir, metrics_jsonl, summary_json)
+
     def save_run_checkpoint(completed_steps: int, *, is_best: bool = False) -> str | None:
         nonlocal checkpoint_path_latest, last_save_wall
         if ckpt_dir is None:
@@ -720,11 +782,31 @@ def train_model(
         if is_best:
             best_path = os.path.join(ckpt_dir, ckpt_ops.BEST_NAME)
             ckpt_ops.save_checkpoint(best_path, state)
+            if sync_dir is not None:
+                drive_sync.sync_weights_best_to_drive(
+                    sync_dir, state, completed_steps, val_loss=best_val_loss
+                )
+                drive_sync.prune_sync_dir(
+                    sync_dir,
+                    keep_last=sync_keep_last,
+                    max_bytes=sync_max_bytes,
+                )
             return best_path
         path = os.path.join(ckpt_dir, f"step_{completed_steps}.pt")
         ckpt_ops.save_checkpoint(path, state)
         ckpt_ops.update_latest(ckpt_dir, path, completed_steps)
         checkpoint_path_latest = path
+        if sync_dir is not None:
+            drive_sync.sync_checkpoint_to_drive(
+                path,
+                sync_dir,
+                completed_steps,
+                metrics_offset=_metrics_offset(),
+            )
+            _sync_logs()
+            drive_sync.prune_sync_dir(
+                sync_dir, keep_last=sync_keep_last, max_bytes=sync_max_bytes
+            )
         ckpt_ops.prune_checkpoints(
             run_dir or ckpt_dir, keep_last=keep_last, keep_best=keep_best
         )
@@ -1044,6 +1126,7 @@ def train_model(
             interval_checkpoint_time = 0.0
             if summary_path is not None:
                 write_summary_atomic(summary_path, _summary("running"))
+            _sync_logs()
             progress.write(
                 f"eval @ {completed_steps}: val loss {final_val:.4f}",
                 file=sys.stderr,
@@ -1129,6 +1212,7 @@ def train_model(
             summary_path,
             _summary("complete" if steps >= total_steps_scheduled else "running"),
         )
+        _sync_logs()
 
     if checkpoint_path is not None:
         os.makedirs(os.path.dirname(checkpoint_path) or ".", exist_ok=True)
@@ -1239,6 +1323,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--metrics-jsonl", default=None)
     parser.add_argument("--summary-json", default=None)
+    parser.add_argument(
+        "--sync-dir",
+        default=None,
+        help="Drive/persistent mirror of the run dir (atomic checkpoint/log sync)",
+    )
+    parser.add_argument("--sync-keep-last", type=int, default=2)
+    parser.add_argument(
+        "--sync-max-gb",
+        type=float,
+        default=3.7,
+        help="byte cap for the sync dir per run in GB (0 = no cap)",
+    )
 
     # Model architecture.
     parser.add_argument("--context-length", type=int, default=512)
@@ -1450,6 +1546,9 @@ def main(argv: list[str] | None = None) -> None:
         tokenizer_desc=tokenizer_desc,
         save_at_end=args.save_at_end,
         total_tokens=args.total_tokens or None,
+        sync_dir=args.sync_dir,
+        sync_keep_last=args.sync_keep_last,
+        sync_max_bytes=int(args.sync_max_gb * 1e9) if args.sync_max_gb > 0 else 0,
     )
 
     out_path = args.out
