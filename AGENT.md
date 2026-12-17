@@ -13,7 +13,9 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 ## Modern model stack (canonical: `src/LLM_arch/`)
 - `config.py` — `GPTConfig` dataclass. Strict validation: `attn_impl` is explicit
   (`mha` requires n_kv_heads None/equal, `gqa` requires n_kv_heads < n_heads with no
-  silent mha rewrite, `mla` requires n_kv_heads None and pos_encoding="rope");
+  silent mha rewrite; the CLI requires an explicit `--n-kv-heads` for `--attn gqa`,
+  while `GPTConfig` itself still derives `max(1, n_heads // 4)` if None, `mla` requires
+  n_kv_heads None and pos_encoding="rope");
   `pos_encoding` in {learned, rope}; `norm_type` in {rmsnorm, layernorm} (default
   rmsnorm); MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`);
   MLA fields (`kv_lora_rank` -> `emb_dim // 4`, `qk_rope_head_dim` -> half a head,

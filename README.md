@@ -97,7 +97,7 @@ first run does both and later runs reuse the cache. Changing `--merges`,
 | `--batch-size` | `8` | batch size |
 | `--context-length` | `128` | sequence length |
 | `--emb-dim` / `--n-layers` | `768` / `21` | model width / depth |
-| `--n-heads` / `--n-kv-heads` | `12` / `3` (GQA) | query / KV heads; omit `--n-kv-heads` for MHA/MLA (setting it raises an error) |
+| `--n-heads` / `--n-kv-heads` | `12` / required for `--attn gqa` | query / KV heads; `--attn gqa` requires an explicit `--n-kv-heads`, and setting it raises an error for MHA/MLA |
 | `--norm` | `rmsnorm` | block/final normalization (`rmsnorm` or `layernorm` ablation) |
 | `--mla-kv-norm` | off | optional RMSNorm on the MLA compressed latent `c_kv` |
 | `--drop-rate` | `0.0` | embedding/attention/residual dropout |
@@ -114,7 +114,7 @@ Examples:
 
 ```bash
 # default: RoPE + GQA
-uv run python src/train.py --steps 200
+uv run python src/train.py --steps 200 --attn gqa --n-kv-heads 3
 
 # MHA baseline, learned positions
 uv run python src/train.py --attn mha --pos learned --out results/mha.json
@@ -126,9 +126,10 @@ uv run python src/train.py --n-experts 4 --top-k 2 --out results/moe.json
 uv run python src/train.py --attn mla --out results/mla.json
 ```
 
-Config validation is strict: `--attn gqa` requires `n_kv_heads < n_heads`
-(no implicit GQA-to-MHA conversion), `--n-kv-heads` is rejected for
-`--attn mha` and `--attn mla`, and `--attn mla --pos learned` raises an error.
+Config validation is strict: `--attn gqa` requires an explicit `--n-kv-heads`
+with `n_kv_heads < n_heads` (no implicit GQA-to-MHA conversion and no derived
+default), `--n-kv-heads` is rejected for `--attn mha` and `--attn mla`, and
+`--attn mla --pos learned` raises an error.
 Use `python -m src.match_configs --vocab-size 8193 --provisional` to search
 `--expert-inner-dim` for a 133.7M target; cache-matched pairs live in
 `src/LLM_arch/presets.py` (`assert_cache_pair`, `assert_same_except_attention`).

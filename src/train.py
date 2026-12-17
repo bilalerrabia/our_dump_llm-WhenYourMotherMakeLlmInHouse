@@ -139,11 +139,12 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
             )
         n_kv_heads = None  # GPTConfig resolves MHA to n_heads
     elif args.attn == "gqa":
-        n_kv_heads = (
-            args.n_kv_heads
-            if args.n_kv_heads is not None
-            else max(1, args.n_heads // 4)
-        )
+        if args.n_kv_heads is None:
+            raise ValueError(
+                "--attn gqa requires an explicit --n-kv-heads "
+                "(e.g. --n-kv-heads 2); use --attn mha for full KV heads"
+            )
+        n_kv_heads = args.n_kv_heads
         if n_kv_heads == args.n_heads:
             raise ValueError(
                 "--attn gqa requires --n-kv-heads < --n-heads; "

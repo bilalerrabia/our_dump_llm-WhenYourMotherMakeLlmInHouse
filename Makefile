@@ -9,7 +9,7 @@ test:
 	@uv run pytest -q
 
 train:
-	@uv run python src/train.py
+	@uv run python src/train.py --attn gqa --n-kv-heads 3
 
 compare:
 	@uv run python src/compare.py
