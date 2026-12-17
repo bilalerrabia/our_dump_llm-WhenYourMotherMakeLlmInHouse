@@ -13,7 +13,9 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 ## Modern model stack (canonical: `src/LLM_arch/`)
 - `config.py` — `GPTConfig` dataclass. Strict validation: `attn_impl` is explicit
   (`mha` requires n_kv_heads None/equal, `gqa` requires n_kv_heads < n_heads with no
-  silent mha rewrite, `mla` requires n_kv_heads None and pos_encoding="rope");
+  silent mha rewrite; the CLI requires an explicit `--n-kv-heads` for `--attn gqa`,
+  while `GPTConfig` itself still derives `max(1, n_heads // 4)` if None, `mla` requires
+  n_kv_heads None and pos_encoding="rope");
   `pos_encoding` in {learned, rope}; `norm_type` in {rmsnorm, layernorm} (default
   rmsnorm); MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`);
   MLA fields (`kv_lora_rank` -> `emb_dim // 4`, `qk_rope_head_dim` -> half a head,
@@ -47,15 +49,61 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   superseded by `model.py`.
 
 ## Harness
-- `src/train.py` — tiny training/eval CLI. Trains/loads a small tokenizer, caches
-  vocab + encoded ids under `artifacts/`, random-window batches, AdamW with
-  warmup+cosine, grad clip, periodic eval, metrics JSON under `results/`.
-  Defaults: `--drop-rate 0.0`, `--norm rmsnorm`, `--weight-decay 0.1`,
-  `--beta2 0.95`; `build_param_groups` decays only `nn.Linear` weights (no decay
-  on biases, embeddings, norms). `--tokenizer-only` stops after tokenization;
-  `--retokenize` ignores the caches. `load_text()` delegates to
-  `src/corpus.load_corpus()`, so `--data` accepts any supported document or a
-  directory of them. Example: `uv run python src/train.py --steps 200`
+- `src/hf_tokenizer.py`, `scripts/train_tokenizer.py` — Decision D1 HF byte-level
+  BPE trainer: total vocab exactly `--vocab-size` (default 8192) including EOS
+  `<|endoftext|>` at id 8191; streams 300 MB FineWeb-Edu sample-10BT by default;
+  atomic `tokenizer.json` save + sha256 print. `tokenizers` pinned `>=0.19,<1.0`
+  (1.0.0 is a pre-release rework without `trainers`/`ByteLevel`).
+- `src/bench_tokenizer.py` — compares HF `encode_batch` vs the repo
+  `Tokenizer.encode_batch_fast` (rank-priority BPE with word cache, added to
+  `src/tokenizer.py`) on the same sample; `repo_tokenizer_from_hf` converts HF
+  merges to repo ids and verifies equality.
+- `src/data_format.py`, `src/prepare_data.py` — stream FineWeb-Edu to uint16/32
+  shards + atomic `manifest.json`; EOS after every doc; validation docs by
+  SHA-1 doc-id hash; resumable after kill; larger `--max-tokens` appends new
+  shards and keeps old train shards + val shard byte-identical. `--num-proc` is
+  accepted but currently single-process (`--doc-batch` uses batched HF encode).
+- `src/sharded_data.py` — `ShardManifest.from_file` (hash/size verification),
+  `MMapShards` (memmap `'r'`), `WindowSampler` (PCG64(seed+epoch) permutation),
+  `ShardedBatchLoader` (deterministic no-replacement windows, no window crosses
+  shard boundary, exact `state_dict`/`load_state_dict`, fixed ordered val
+  batches), `copy_shards_local` (streaming copy + sha256 verify), CLI
+  `verify`/`copy`.
+- CLI scripts using `datasets` use an `os._exit` wrapper after flushing output
+  because the installed datasets streaming generator cleanup can hang shutdown.
+- `src/LLM_arch/sdpa.py` — SDPA wrapper with manual reference; GQA `enable_gqa`
+  (fallback repeat only if unsupported) and MLA pad-V/slice fallback; records
+  `last_backend` / model `last_attn_backends`.
+- `src/LLM_arch/moe.py` — sorted-by-expert dispatch (one `counts.tolist()` sync
+  per layer), `forward_loop_reference` for equivalence tests, per-layer router
+  stats (`tokens_per_expert`, `router_entropy`, `max_load`, `aux_loss`).
+- Stage 3 harness: `src/checkpoint.py` (atomic save/load, latest pointer,
+  rotation keep-last/best), `src/logging_utils.py` (fsynced JSONL logger,
+  MetricsState, atomic summary), `src/status.py` (ETA from rolling tokens/s),
+  `src/bench_train.py` (step timing + projections), `scripts/t4_smoke.py`,
+  `scripts/lr_pilot.py`, `tests/golden/` (fp32 forward regression).
+- Stage 4 harness: `src/drive_sync.py` (atomic verified sync copies, weights-only
+  best, pruning 2 full + best under 3.7 GiB, restore newer local/sync checkpoint
+  with metrics offset + summary; `train.py --sync-dir/--sync-keep-last/--sync-max-gb`;
+  interval counters + legacy generator state stored for exact resume),
+  `colab/run.ipynb` + `colab/sweep.py` (data-driven run specs, skip complete,
+  resume auto, short-budget sweep presets, status/bench/aggregation cells),
+  `src/LLM_arch/cache.py` (post-RoPE K/V at n_kv heads or MLA c_kv+k_pe only,
+  dtype-configurable, measured nbytes = formula), `Attention`/`MultiHeadLatentAttention`/
+  `GPTModel` `cache=`/`use_cache=`/`absorbed=` inference branches separate from the
+  frozen training forward, MLA naive+absorbed (`prepare_absorbed_weights`),
+  `GPTConfig.rope_max_len` + `RotaryEmbedding.ensure_len` for >context inference,
+  `src/bench_infer.py` (prefill/decode tok/s, peak memory, measured cache bytes,
+  per-row OOM), `src/compare.py` extended (load_summaries + JSONL, markdown/LaTeX,
+  4 vector PDF figures in Okabe-Ito palette), `scripts/stage4_cpu_suite.py` (tiny
+  CPU end-to-end sweep -> bench -> compare).
+- `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
+  `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
+  on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
+  append-only JSONL + summary, expert stats and SDPA backend logging. CLI
+  defaults: ctx512, micro8, global batch 131072, lr3e-4 cosine to 10%,
+  warmup auto 2.5%, wd0.1, betas(0.9,0.95), clip1.0, precision fp16 (CPU pass
+  `--precision fp32`).
 - `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
 
 ## Classic pipeline (unchanged)
@@ -67,10 +115,37 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 127 tests.
+- Test: `make test` (`uv run pytest -q`) — 234 tests.
+- Stage 4 inference bench: `python -m src.bench_infer --matching-json
+  results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
+  --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
+  --dtype fp16 --cache-dtype fp16 --device cuda --out results/infer_bench.json`.
+- Stage 4 aggregation: `python -m src.compare --results-dir results/runs
+  --infer-json results/infer_bench.json --out-md results/summary.md
+  --out-tex results/summary.tex --out-dir results/figures`.
+- CPU tiny suite: `python scripts/stage4_cpu_suite.py` (writes results/stage4_cpu).
+- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb).
 - Train: `make train` or the example above. Compare: `make compare`.
-- Matching: `python -m src.match_configs --vocab-size 8193 --provisional`
-  (writes `results/matching_PROVISIONAL.{json,md}`; vocab size undecided).
+- Tokenizer (D1): `python scripts/train_tokenizer.py --out artifacts/tokenizer.json`
+  (HF byte-level BPE, total vocab 8192 incl EOS `<|endoftext|>` at id 8191,
+  default 300 MB FineWeb-Edu sample-10BT; prints sha256).
+- Tokenizer bench: `python -m src.bench_tokenizer --tokenizer-path tokens.json`.
+- Prepare data: `python -m src.prepare_data --out-dir ... --tokenizer-path ...`
+  (`--max-tokens`, `--val-tokens`, `--shard-tokens`, `--resume` default on,
+  `--overwrite`; re-run with larger `--max-tokens` appends shards without
+  changing existing shards or val shard).
+- Load/verify shards: `python -m src.sharded_data verify|copy --manifest ...`
+  (`copy --src ... --dst ...` verifies sha256).
+- Sharded training: `python -m src.train --data-manifest ... --precision fp16
+  --device cuda --context-length 512 --micro-batch 8 --grad-accum 32
+  --total-tokens ... --run-dir ... --resume auto` (CPU pass `--precision fp32`).
+- Status/ETA: `python -m src.status --run-dir ... --json`.
+- Bench/LR pilot/T4 smoke: `python -m src.bench_train ...`,
+  `python scripts/lr_pilot.py --data-manifest ...`,
+  `python scripts/t4_smoke.py --data-manifest ...`.
+- Matching: `python -m src.match_configs --strict` (default vocab 8192 total
+  including EOS; writes `results/matching.{json,md}`; pass `--provisional` for
+  any other `--vocab-size`).
 - Corpus report: `make corpus` (`uv run python -m src.corpus data`).
 - Classic demo: `make` / `uv run python main.py`.
 - Supported Python >= 3.10, torch >= 2.4 (`requirements-colab.txt` for Colab, pip

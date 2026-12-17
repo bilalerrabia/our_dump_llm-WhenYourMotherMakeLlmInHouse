@@ -29,7 +29,7 @@ from src.LLM_arch.presets import (
 )
 
 DEFAULT_TARGET = 133_700_000
-DEFAULT_VOCAB_SIZE = 8193  # 8192 BPE + EOS; provisional until tokenizer choice
+DEFAULT_VOCAB_SIZE = 8192  # total vocab including one EOS token (id 8191)
 DEFAULT_INNER_STEP = 8
 DEFAULT_INNER_MIN = 64
 DEFAULT_INNER_MAX = 8192
@@ -233,7 +233,7 @@ def render_markdown(payload: dict) -> str:
     if payload.get("provisional"):
         lines += [
             f"> **PROVISIONAL** — vocabulary size {payload['vocab_size']} "
-            "(8192 + EOS) is assumed; tokenizer choice is undecided.",
+            "is not the final vocab; rerun once the tokenizer is final.",
             "",
         ]
     lines += [
@@ -273,7 +273,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--vocab-size",
         type=int,
         default=DEFAULT_VOCAB_SIZE,
-        help="vocabulary size (8193 = 8192 BPE + EOS is provisional)",
+        help="total vocabulary size including EOS (default 8192; use --provisional for other values)",
     )
     parser.add_argument("--inner-step", type=int, default=DEFAULT_INNER_STEP)
     parser.add_argument("--inner-min", type=int, default=DEFAULT_INNER_MIN)
@@ -301,6 +301,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> dict:
     args = parse_args(argv)
+    if args.vocab_size != DEFAULT_VOCAB_SIZE and not args.provisional:
+        raise SystemExit(
+            f"--vocab-size {args.vocab_size} differs from the default "
+            f"{DEFAULT_VOCAB_SIZE}; pass --provisional to mark the output"
+        )
     model_types = tuple(m.strip() for m in args.models.split(",") if m.strip())
     rows = matching_rows(
         target_params=args.target_params,
@@ -337,8 +342,8 @@ def main(argv: list[str] | None = None) -> dict:
     }
     if args.provisional:
         payload["note"] = (
-            "Vocabulary size 8193 (8192 + EOS) is provisional; rerun with the "
-            "final --vocab-size once the tokenizer is chosen."
+            f"Vocabulary size {args.vocab_size} is marked provisional; rerun "
+            "from the final tokenizer without --provisional when fixed at 8192."
         )
 
     out = args.out

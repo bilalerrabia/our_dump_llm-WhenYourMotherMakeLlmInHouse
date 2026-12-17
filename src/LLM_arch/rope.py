@@ -39,12 +39,22 @@ class RotaryEmbedding(nn.Module):
             base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._build_tables(max_seq_len)
 
-        positions = torch.arange(max_seq_len, dtype=torch.float32)
-        freqs = torch.outer(positions, inv_freq)  # (T, d/2)
+    def _build_tables(self, length: int) -> None:
+        positions = torch.arange(length, dtype=torch.float32)
+        freqs = torch.outer(positions, self.inv_freq)  # (T, d/2)
         emb = torch.cat((freqs, freqs), dim=-1)  # (T, d)
         self.register_buffer("cos_cached", emb.cos(), persistent=False)
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
+
+    def ensure_len(self, n: int) -> None:
+        """Extend the cos/sin tables for inference beyond the training context."""
+        n = int(n)
+        if n <= self.max_seq_len:
+            return
+        self._build_tables(n)
+        self.max_seq_len = n
 
     def forward(
         self,
