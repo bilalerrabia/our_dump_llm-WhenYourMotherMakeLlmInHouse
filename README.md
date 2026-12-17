@@ -93,9 +93,17 @@ first run does both and later runs reuse the cache. Changing `--merges`,
 |---|---|---|
 | `--data` | `data` | corpus file or directory (txt/md/rst/pdf/docx/epub) |
 | `--merges` | `1000` | BPE merges (vocab = 256 + merges) |
-| `--steps` | `200` | optimizer steps |
-| `--batch-size` | `8` | batch size |
-| `--context-length` | `128` | sequence length |
+| `--steps` | `200` when `--total-tokens` unset | optimizer steps (overrides derived steps) |
+| `--micro-batch` / `--batch-size` | `8` | micro-batch size |
+| `--grad-accum` | `32` | accumulation steps (derived from `--global-batch-tokens` if >0) |
+| `--global-batch-tokens` | `131072` | global tokens/step (8*32*512); `0` uses `--grad-accum` |
+| `--total-tokens` | `0` (unset) | derive steps = ceil(total / tokens-per-step) |
+| `--context-length` | `512` | sequence length |
+| `--precision` | `fp16` (requires CUDA; pass `fp32` on CPU) | AMP autocast + GradScaler, fp32 master weights |
+| `--attn-kernel` | `sdpa` | `sdpa` (with GQA/MLA fallbacks) or `manual` reference |
+| `--moe-dispatch` | `sorted` | sorted-by-expert dispatch or `loop` reference |
+| `--expert-stats` / `--no-expert-stats` | on | per-layer router stats in eval JSONL |
+| `--data-manifest` | none | use Stage 2 sharded loader instead of tiny corpus |
 | `--emb-dim` / `--n-layers` | `768` / `21` | model width / depth |
 | `--n-heads` / `--n-kv-heads` | `12` / required for `--attn gqa` | query / KV heads; `--attn gqa` requires an explicit `--n-kv-heads`, and setting it raises an error for MHA/MLA |
 | `--norm` | `rmsnorm` | block/final normalization (`rmsnorm` or `layernorm` ablation) |
@@ -139,6 +147,47 @@ MLA keeps `kv_lora_rank + qk_rope_head_dim` values per token per layer instead
 of `2 * n_kv_heads * head_dim`, so its cache is much smaller than GQA's; the
 cost is a rank bottleneck on the KV side. At full rank
 (`kv_lora_rank == n_heads * d_nope`, no RoPE slice) it is exactly MHA.
+
+## Stage 3 training (AMP, resume, logging, SDPA/MoE dispatch)
+
+Paper defaults on the CLI: context 512, micro-batch 8, global batch 131072
+tokens (8 x 32 x 512), AdamW peak LR 3e-4 with linear warmup then cosine to 10%
+of peak, betas (0.9, 0.95), weight decay 0.1 on Linear weights only, grad clip
+1.0, fp16 autocast + GradScaler with fp32 master weights (CPU needs
+`--precision fp32`). Default model forward uses `F.scaled_dot_product_attention`
+(GQA via `enable_gqa`, no repeat materialization; MLA pad-V fallback if a
+backend rejects E_qk != E_v); `--attn-kernel manual` keeps the reference path.
+MoE defaults to sorted-by-expert dispatch with one host sync per layer and
+per-layer router stats (`tokens_per_expert`, `router_entropy`, `max_load`,
+`aux_loss`) logged at eval. On CUDA OOM the micro-batch is halved and grad-accum
+raised to keep tokens/step constant, with the event logged.
+
+```bash
+# sharded-loader training with exact-resume checkpoints + JSONL/summary logs
+python -m src.train --data-manifest /content/data/manifest.json \
+  --attn gqa --n-kv-heads 2 --n-experts 4 --top-k 2 --expert-inner-dim 712 \
+  --context-length 512 --micro-batch 8 --grad-accum 32 \
+  --total-tokens 1300000000 --precision fp16 --device cuda \
+  --run-dir /content/drive/MyDrive/our_llm/runs/gqa_moe_s123 \
+  --resume auto --save-every-min 15
+
+# status/ETA from JSONL + checkpoint; time-budget benchmark; LR pilot
+python -m src.status --run-dir /content/drive/MyDrive/our_llm/runs/gqa_moe_s123
+python -m src.bench_train --data-manifest /content/data/manifest.json \
+  --device cuda --precision fp16 --out /content/drive/MyDrive/our_llm/time_budget.json
+python scripts/lr_pilot.py --data-manifest /content/data/manifest.json \
+  --out-dir /content/drive/MyDrive/our_llm/lr_pilot --device cuda --precision fp16
+```
+
+Checkpoints (`src/checkpoint.py`) store model, optimizer, scheduler, scaler,
+all RNG states, step, tokens_seen, data-loader state, config, hashes and
+versions; writes are temp+fsync+rename; `--save-every-min`, `--keep-last`,
+`--keep-best` rotate step files plus `best.pt`. `src/logging_utils.py` writes
+append-only fsynced `metrics.jsonl` records (eval `tokens_per_s` excludes eval
+time) and an atomic `summary.json`. Golden fp32 forward logits for dense/MoE
+MHA/GQA/MLA live in `tests/golden/` (`scripts/make_golden.py` regenerates).
+`scripts/t4_smoke.py` runs 30 fp16 steps for GQA-MoE and MLA-MoE at the real
+config with one resume cycle; CPU-only tests cover the same code paths.
 
 ## Data preparation (Stage 2, FineWeb-Edu)
 
@@ -204,7 +253,9 @@ make    # uv sync + main.py: tokenize -> sliding windows -> embeddings
 - `src/match_configs.py` — meta-device parameter matching for dense/MoE variants
 - `src` modules: tokenizer/data prep (`scripts/train_tokenizer.py`, `src/hf_tokenizer.py`,
   `src/bench_tokenizer.py`, `src/data_format.py`, `src/prepare_data.py`,
-  `src/sharded_data.py`)
+  `src/sharded_data.py`); Stage 3 training (`src/checkpoint.py`,
+  `src/logging_utils.py`, `src/status.py`, `src/bench_train.py`,
+  `src/LLM_arch/sdpa.py`, `scripts/t4_smoke.py`, `scripts/lr_pilot.py`)
 - `colab/prepare_data_cells.md` — CPU-only Colab cells for tokenizer + data prep
 - `src/train.py`, `src/compare.py` — training and comparison harness
 - `requirements-colab.txt` — extra Colab dependencies (pip, no uv; uses Colab torch)

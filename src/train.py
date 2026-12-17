@@ -568,6 +568,7 @@ def train_model(
     tokens_seen = 0
     best_val_loss: float | None = None
     overflow_count = 0
+    nonfinite_grad_count = 0
     oom_events: list[dict] = []
     last_eval_step = 0
     last_eval_tokens = 0
@@ -584,6 +585,7 @@ def train_model(
     interval_aux_sum = 0.0
     interval_aux_count = 0
     interval_grad_sum = 0.0
+    interval_nonfinite_grads = 0
     interval_checkpoint_time = 0.0
 
     logger = JSONLLogger(metrics_jsonl, append=True) if metrics_jsonl else None
@@ -787,12 +789,14 @@ def train_model(
     for step in progress:
         pre_data_state = None
         pre_gen_state = None
-        if data_loader is not None:
-            pre_data_state = data_loader.state_dict()
-        else:
-            pre_gen_state = generator.get_state()
         while True:
             retry_oom = False
+            pre_data_state = None
+            pre_gen_state = None
+            if data_loader is not None:
+                pre_data_state = data_loader.state_dict()
+            else:
+                pre_gen_state = generator.get_state()
             step_start = time.perf_counter()
             optimizer.zero_grad(set_to_none=True)
             if data_loader is not None:
@@ -893,9 +897,13 @@ def train_model(
         tokens_seen += step_tokens
         ce_mean = ce_sum / grad_accum
         aux_mean = (aux_sum / aux_count) if aux_count else None
-        grad_norm, skipped = optimizer_step_amp(
+        grad_norm_raw, skipped = optimizer_step_amp(
             model, optimizer, scaler, scheduler, grad_clip, precision
         )
+        grad_norm_is_finite = math.isfinite(grad_norm_raw)
+        grad_norm = grad_norm_raw if grad_norm_is_finite else 0.0
+        if not grad_norm_is_finite:
+            nonfinite_grad_count += 1
         if skipped:
             overflow_count += 1
         if step + 1 < steps:
@@ -911,15 +919,17 @@ def train_model(
             interval_aux_sum += aux_mean
             interval_aux_count += 1
         interval_grad_sum += grad_norm
+        interval_nonfinite_grads += 0 if grad_norm_is_finite else 1
         step_losses.append(ce_mean)
 
         progress.set_postfix(
             ce=f"{ce_mean:.4f}",
-            aux="--" if aux_mean is None else f"{aux_mean:.4f}",
+            aux="..." if aux_mean is None else f"{aux_mean:.4f}",
             lr=f"{lr_now:.2e}",
-            gn=f"{grad_norm:.2f}",
+            gn="nan" if not grad_norm_is_finite else f"{grad_norm:.2f}",
             refresh=False,
         )
+        grad_norm_log = grad_norm if grad_norm_is_finite else None
         if log_every > 0 and (step % log_every == 0 or step == steps - 1):
             train_curve.append(
                 {
@@ -927,7 +937,9 @@ def train_model(
                     "ce": round(ce_mean, 4),
                     "aux": None if aux_mean is None else round(aux_mean, 4),
                     "lr": round(lr_now, 8),
-                    "grad_norm": round(grad_norm, 4),
+                    "grad_norm": None
+                    if grad_norm_log is None
+                    else round(grad_norm_log, 4),
                 }
             )
         if logger is not None and log_every > 0 and (step + 1) % log_every == 0:
@@ -938,7 +950,7 @@ def train_model(
                     "train_loss": ce_mean,
                     "aux_loss": aux_mean,
                     "lr": lr_now,
-                    "grad_norm": grad_norm,
+                    "grad_norm": grad_norm_log,
                     "tokens_seen": int(tokens_seen),
                     "tokens_per_s": round(
                         step_tokens / max(step_time, 1e-9), 1
@@ -999,7 +1011,12 @@ def train_model(
                         "val_loss": final_val,
                         "val_ppl": math.exp(min(final_val, 50.0)),
                         "lr": lr_now,
-                        "grad_norm": interval_grad_sum / max(interval_steps, 1),
+                        "grad_norm": (
+                            interval_grad_sum
+                            / max(interval_steps - interval_nonfinite_grads, 1)
+                        )
+                        if interval_steps > interval_nonfinite_grads
+                        else None,
                         "step_time_s": step_time_mean,
                         "tokens_per_s": tok_per_s,
                         "eval_time_s": eval_time,
@@ -1023,6 +1040,7 @@ def train_model(
             interval_aux_sum = 0.0
             interval_aux_count = 0
             interval_grad_sum = 0.0
+            interval_nonfinite_grads = 0
             interval_checkpoint_time = 0.0
             if summary_path is not None:
                 write_summary_atomic(summary_path, _summary("running"))
@@ -1078,7 +1096,12 @@ def train_model(
                     "val_loss": final_val,
                     "val_ppl": math.exp(min(final_val, 50.0)),
                     "lr": float(scheduler.get_last_lr()[0]),
-                    "grad_norm": interval_grad_sum / max(interval_steps, 1),
+                    "grad_norm": (
+                            interval_grad_sum
+                            / max(interval_steps - interval_nonfinite_grads, 1)
+                        )
+                        if interval_steps > interval_nonfinite_grads
+                        else None,
                     "step_time_s": step_time_mean,
                     "tokens_per_s": tok_per_s,
                     "eval_time_s": eval_time,

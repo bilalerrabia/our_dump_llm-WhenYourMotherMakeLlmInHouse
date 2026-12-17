@@ -524,6 +524,69 @@ def test_resume_10_plus_new_process_10_equals_20(tmp_path):
         assert torch.equal(full_state[name], split_state[name]), name
 
 
+def test_cli_main_sharded_loader_path(tmp_path):
+    from src.train import main as train_main
+
+    manifest_path, manifest = _make_manifest_dir(tmp_path / "data")
+    out_json = tmp_path / "metrics.json"
+    run_dir = tmp_path / "run"
+    train_main(
+        [
+            "--data-manifest", manifest_path,
+            "--attn", "gqa", "--n-kv-heads", "2",
+            "--emb-dim", "32", "--n-heads", "4", "--n-layers", "1",
+            "--expert-inner-dim", "32", "--context-length", "8",
+            "--micro-batch", "2", "--grad-accum", "1",
+            "--global-batch-tokens", "0", "--steps", "2",
+            "--precision", "fp32", "--device", "cpu",
+            "--run-dir", str(run_dir), "--resume", "none",
+            "--save-every-min", "0", "--eval-every", "0",
+            "--eval-batches", "1", "--log-every", "1",
+            "--out", str(out_json),
+        ]
+    )
+    assert out_json.exists()
+    metrics = json.loads(out_json.read_text())
+    assert metrics["tokens_seen"] == 32
+    assert metrics["manifest_hash"] == ShardManifest.from_file(manifest_path).manifest_hash
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["status"] == "complete"
+    assert summary["tokens_seen"] == 32
+    assert (run_dir / "checkpoints" / "latest.json").exists()
+    assert (run_dir / "metrics.jsonl").exists()
+
+
+def test_cli_main_old_tiny_corpus_path(tmp_path, monkeypatch):
+    from src.train import main as train_main
+
+    monkeypatch.chdir(tmp_path)
+    data_file = tmp_path / "corpus.txt"
+    data_file.write_text("hello world this is a tiny corpus test " * 2000)
+    out_json = tmp_path / "metrics_old.json"
+    run_dir = tmp_path / "run_old"
+    train_main(
+        [
+            "--data", str(data_file),
+            "--max-chars", "30000",
+            "--merges", "50",
+            "--attn", "mha",
+            "--emb-dim", "32", "--n-heads", "4", "--n-layers", "1",
+            "--expert-inner-dim", "32", "--context-length", "8",
+            "--micro-batch", "2", "--grad-accum", "1",
+            "--global-batch-tokens", "0", "--steps", "2",
+            "--precision", "fp32", "--device", "cpu",
+            "--run-dir", str(run_dir), "--resume", "none",
+            "--save-every-min", "0", "--eval-every", "0",
+            "--eval-batches", "1", "--log-every", "1",
+            "--out", str(out_json),
+        ]
+    )
+    metrics = json.loads(out_json.read_text())
+    assert metrics["tokens_seen"] == 32
+    assert metrics["final_val_loss"] > 0
+    assert (run_dir / "summary.json").exists()
+
+
 def test_old_tiny_corpus_path_still_works_via_train_model():
     cfg = _tiny_cfg(attn_impl="mha", n_kv_heads=4)
     data = torch.randint(0, 64, (128,))
