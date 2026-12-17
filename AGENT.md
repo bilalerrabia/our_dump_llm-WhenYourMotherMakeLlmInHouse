@@ -67,7 +67,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 126 tests.
+- Test: `make test` (`uv run pytest -q`) — 127 tests.
 - Train: `make train` or the example above. Compare: `make compare`.
 - Matching: `python -m src.match_configs --vocab-size 8193 --provisional`
   (writes `results/matching_PROVISIONAL.{json,md}`; vocab size undecided).

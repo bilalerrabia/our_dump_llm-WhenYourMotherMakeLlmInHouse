@@ -279,3 +279,12 @@ def test_mla_cli_rejects_n_kv_heads_and_learned_positions():
         build_config(parse_args(["--attn", "mla", "--n-kv-heads", "2"]), vocab_size=64)
     with pytest.raises(ValueError, match="rope"):
         build_config(parse_args(["--attn", "mla", "--pos", "learned"]), vocab_size=64)
+
+
+def test_cli_strict_attention_flags():
+    cfg = build_config(parse_args(["--attn", "mha"]), vocab_size=64)
+    assert cfg.attn_impl == "mha" and cfg.n_kv_heads == cfg.n_heads
+    with pytest.raises(ValueError, match="n-kv-heads"):
+        build_config(parse_args(["--attn", "mha", "--n-kv-heads", "2"]), vocab_size=64)
+    with pytest.raises(ValueError, match="gqa"):
+        build_config(parse_args(["--attn", "gqa", "--n-kv-heads", "12"]), vocab_size=64)
