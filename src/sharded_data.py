@@ -367,6 +367,20 @@ class ShardedBatchLoader:
 
     # --- exact resume state ----------------------------------------------
 
+    def set_micro_batch(self, micro_batch: int, grad_accum: int) -> None:
+        """Change micro/accum grouping while keeping windows per step fixed."""
+        micro_batch = int(micro_batch)
+        grad_accum = int(grad_accum)
+        if micro_batch < 1 or grad_accum < 1:
+            raise ValueError("micro_batch and grad_accum must be >= 1")
+        if micro_batch * grad_accum != self.windows_per_step:
+            raise ValueError(
+                "micro_batch * grad_accum must stay unchanged "
+                f"({micro_batch}*{grad_accum} != {self.windows_per_step})"
+            )
+        self.micro_batch = micro_batch
+        self.grad_accum = grad_accum
+
     def state_dict(self) -> dict:
         epoch, offset = divmod(self.windows_consumed, self.total_windows)
         return {
