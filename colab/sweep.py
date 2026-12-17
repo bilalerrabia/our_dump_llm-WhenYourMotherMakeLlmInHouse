@@ -182,6 +182,8 @@ def build_train_command(
         run_dir,
         "--sync-dir",
         sync_dir,
+        "--out",
+        os.path.join(run_dir, "metrics.json"),
         "--resume",
         "auto",
         "--attn",

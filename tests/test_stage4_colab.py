@@ -159,7 +159,7 @@ def test_train_commands_identical_hyperparameters_across_main_runs(tmp_path):
     shared_keys = set.intersection(*(set(f) for f in parsed.values()))
     attention_keys = {
         "--attn", "--n-kv-heads", "--kv-lora-rank", "--qk-rope-head-dim",
-        "--run-dir", "--sync-dir", "--expert-inner-dim",
+        "--run-dir", "--sync-dir", "--expert-inner-dim", "--out",
     }
     for key in shared_keys - attention_keys:
         values = {f[key] for f in parsed.values()}

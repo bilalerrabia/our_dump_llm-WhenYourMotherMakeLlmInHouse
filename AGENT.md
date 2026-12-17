@@ -82,6 +82,21 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   MetricsState, atomic summary), `src/status.py` (ETA from rolling tokens/s),
   `src/bench_train.py` (step timing + projections), `scripts/t4_smoke.py`,
   `scripts/lr_pilot.py`, `tests/golden/` (fp32 forward regression).
+- Stage 4 harness: `src/drive_sync.py` (atomic verified sync copies, weights-only
+  best, pruning 2 full + best under 3.7 GiB, restore newer local/sync checkpoint
+  with metrics offset + summary; `train.py --sync-dir/--sync-keep-last/--sync-max-gb`;
+  interval counters + legacy generator state stored for exact resume),
+  `colab/run.ipynb` + `colab/sweep.py` (data-driven run specs, skip complete,
+  resume auto, short-budget sweep presets, status/bench/aggregation cells),
+  `src/LLM_arch/cache.py` (post-RoPE K/V at n_kv heads or MLA c_kv+k_pe only,
+  dtype-configurable, measured nbytes = formula), `Attention`/`MultiHeadLatentAttention`/
+  `GPTModel` `cache=`/`use_cache=`/`absorbed=` inference branches separate from the
+  frozen training forward, MLA naive+absorbed (`prepare_absorbed_weights`),
+  `GPTConfig.rope_max_len` + `RotaryEmbedding.ensure_len` for >context inference,
+  `src/bench_infer.py` (prefill/decode tok/s, peak memory, measured cache bytes,
+  per-row OOM), `src/compare.py` extended (load_summaries + JSONL, markdown/LaTeX,
+  4 vector PDF figures in Okabe-Ito palette), `scripts/stage4_cpu_suite.py` (tiny
+  CPU end-to-end sweep -> bench -> compare).
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
@@ -100,7 +115,16 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 202 tests.
+- Test: `make test` (`uv run pytest -q`) — 234 tests.
+- Stage 4 inference bench: `python -m src.bench_infer --matching-json
+  results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
+  --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
+  --dtype fp16 --cache-dtype fp16 --device cuda --out results/infer_bench.json`.
+- Stage 4 aggregation: `python -m src.compare --results-dir results/runs
+  --infer-json results/infer_bench.json --out-md results/summary.md
+  --out-tex results/summary.tex --out-dir results/figures`.
+- CPU tiny suite: `python scripts/stage4_cpu_suite.py` (writes results/stage4_cpu).
+- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb).
 - Train: `make train` or the example above. Compare: `make compare`.
 - Tokenizer (D1): `python scripts/train_tokenizer.py --out artifacts/tokenizer.json`
   (HF byte-level BPE, total vocab 8192 incl EOS `<|endoftext|>` at id 8191,
