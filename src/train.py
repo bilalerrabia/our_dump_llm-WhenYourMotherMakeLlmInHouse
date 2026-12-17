@@ -853,6 +853,7 @@ def train_model(
             "checkpoint_path": checkpoint_path_latest,
             "status": status,
             "precision": precision,
+            "seed": int(seed),
             "micro_batch": int(micro_batch),
             "grad_accum": int(grad_accum),
             "overflow_count": int(overflow_count),
@@ -1333,7 +1334,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sync-max-gb",
         type=float,
         default=3.7,
-        help="byte cap for the sync dir per run in GB (0 = no cap)",
+        help="byte cap for the sync dir per run in GiB (0 = no cap)",
     )
 
     # Model architecture.
@@ -1548,7 +1549,7 @@ def main(argv: list[str] | None = None) -> None:
         total_tokens=args.total_tokens or None,
         sync_dir=args.sync_dir,
         sync_keep_last=args.sync_keep_last,
-        sync_max_bytes=int(args.sync_max_gb * 1e9) if args.sync_max_gb > 0 else 0,
+        sync_max_bytes=int(args.sync_max_gb * 1024**3) if args.sync_max_gb > 0 else 0,
     )
 
     out_path = args.out
