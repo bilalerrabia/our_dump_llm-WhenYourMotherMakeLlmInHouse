@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 import torch
 
 from src.LLM_arch.model import GPTModel, active_param_count, param_count
@@ -10,6 +11,7 @@ from src.match_configs import (
     main,
     match_inner_dim,
     matching_rows,
+    parse_args,
     render_markdown,
 )
 
@@ -121,6 +123,14 @@ def test_matching_cli_writes_provisional_outputs(tmp_path):
     md = out_md.read_text()
     assert md.startswith("# PROVISIONAL parameter matching table")
     assert "PROVISIONAL" in md
+
+
+def test_matching_default_vocab_is_8192():
+    args = parse_args([])
+    assert args.vocab_size == 8192
+    assert args.provisional is False
+    with pytest.raises(SystemExit, match="provisional"):
+        main(["--vocab-size", "8193", "--models", "dense"])
 
 
 def test_render_markdown_marks_provisional():

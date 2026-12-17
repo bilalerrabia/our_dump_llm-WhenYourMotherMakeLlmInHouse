@@ -71,8 +71,9 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 ## Commands
 - Test: `make test` (`uv run pytest -q`) — 127 tests.
 - Train: `make train` or the example above. Compare: `make compare`.
-- Matching: `python -m src.match_configs --vocab-size 8193 --provisional`
-  (writes `results/matching_PROVISIONAL.{json,md}`; vocab size undecided).
+- Matching: `python -m src.match_configs --strict` (default vocab 8192 total
+  including EOS; writes `results/matching.{json,md}`; pass `--provisional` for
+  any other `--vocab-size`).
 - Corpus report: `make corpus` (`uv run python -m src.corpus data`).
 - Classic demo: `make` / `uv run python main.py`.
 - Supported Python >= 3.10, torch >= 2.4 (`requirements-colab.txt` for Colab, pip

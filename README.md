@@ -130,8 +130,9 @@ Config validation is strict: `--attn gqa` requires an explicit `--n-kv-heads`
 with `n_kv_heads < n_heads` (no implicit GQA-to-MHA conversion and no derived
 default), `--n-kv-heads` is rejected for `--attn mha` and `--attn mla`, and
 `--attn mla --pos learned` raises an error.
-Use `python -m src.match_configs --vocab-size 8193 --provisional` to search
-`--expert-inner-dim` for a 133.7M target; cache-matched pairs live in
+Use `python -m src.match_configs` (default vocab 8192 total including EOS; pass
+`--provisional` for other `--vocab-size` values) to search `--expert-inner-dim`
+for a 133.7M target; cache-matched pairs live in
 `src/LLM_arch/presets.py` (`assert_cache_pair`, `assert_same_except_attention`).
 
 MLA keeps `kv_lora_rank + qk_rope_head_dim` values per token per layer instead
