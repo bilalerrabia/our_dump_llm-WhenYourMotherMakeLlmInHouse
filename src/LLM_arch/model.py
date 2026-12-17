@@ -29,6 +29,7 @@ def build_attention(
             qk_rope_head_dim=cfg.qk_rope_head_dim,
             qkv_bias=cfg.qkv_bias,
             rope=rope,
+            kv_norm=cfg.mla_kv_norm,
         )
     return Attention(
         d_in=cfg.emb_dim,

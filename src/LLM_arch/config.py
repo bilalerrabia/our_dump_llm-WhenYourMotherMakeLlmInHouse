@@ -7,20 +7,20 @@ from dataclasses import asdict, dataclass
 class GPTConfig:
     """Hyper-parameters for GPTModel.
 
-    The attention variant is derived from ``n_kv_heads``:
-      n_kv_heads == n_heads -> "mha" (plain multi-head attention)
-      n_kv_heads <  n_heads -> "gqa" (grouped-query attention)
-    ``attn_impl="mla"`` switches to multi-head latent attention, where the KV
-    side is compressed to ``kv_lora_rank`` dims plus a decoupled rotary key of
-    ``qk_rope_head_dim`` dims. Both default to None and are derived in
-    ``__post_init__`` (``emb_dim // 4`` and half a head, even).
+    ``attn_impl`` selects the attention structure explicitly:
+      "mha" requires n_kv_heads omitted or equal to n_heads;
+      "gqa" requires n_kv_heads < n_heads (default: max(1, n_heads // 4));
+      "mla" requires n_kv_heads omitted and pos_encoding="rope".
+    ``attn_impl="mla"`` compresses the KV side to ``kv_lora_rank`` dims plus a
+    decoupled rotary key of ``qk_rope_head_dim`` dims. Both default to None and
+    are derived in ``__post_init__`` (``emb_dim // 4`` and half a head, even).
     """
 
     vocab_size: int = 1256
     context_length: int = 128
     emb_dim: int = 768
     n_heads: int = 12
-    n_kv_heads: int = 3
+    n_kv_heads: int | None = None
     n_layers: int = 21
     drop_rate: float = 0.1
     norm_type: str = "rmsnorm"  # "rmsnorm" | "layernorm"
@@ -30,31 +30,49 @@ class GPTConfig:
     attn_impl: str = "gqa"  # "mha" | "gqa" | "mla"
     kv_lora_rank: int | None = None  # MLA latent width
     qk_rope_head_dim: int | None = None  # MLA decoupled rope slice
+    mla_kv_norm: bool = False  # optional RMSNorm on the compressed latent
     n_experts: int = 1
     top_k: int = 1
     aux_loss_coef: float = 0.01
     expert_inner_dim: int | None = 3120
-    capacity_factor: float | None = None
 
     def __post_init__(self) -> None:
         if self.attn_impl not in {"mha", "gqa", "mla"}:
             raise ValueError(f"unknown attn_impl: {self.attn_impl!r}")
         if self.emb_dim % self.n_heads != 0:
             raise ValueError("emb_dim must be divisible by n_heads")
-        if self.attn_impl != "mla" and (
-            self.n_kv_heads < 1 or self.n_heads % self.n_kv_heads != 0
-        ):
-            raise ValueError("n_heads must be divisible by n_kv_heads (>= 1)")
-        if self.attn_impl == "mha" and self.n_kv_heads != self.n_heads:
-            raise ValueError("attn_impl='mha' requires n_kv_heads == n_heads")
-        if self.attn_impl == "gqa" and self.n_kv_heads == self.n_heads:
-            self.attn_impl = "mha"  # GQA with one group is plain MHA
+
+        if self.attn_impl == "mla":
+            if self.n_kv_heads is not None:
+                raise ValueError(
+                    "attn_impl='mla' does not use n_kv_heads; leave it unset (None)"
+                )
+        elif self.attn_impl == "mha":
+            if self.n_kv_heads is None:
+                self.n_kv_heads = self.n_heads
+            elif self.n_kv_heads != self.n_heads:
+                raise ValueError("attn_impl='mha' requires n_kv_heads == n_heads")
+        else:  # gqa
+            if self.n_kv_heads is None:
+                self.n_kv_heads = max(1, self.n_heads // 4)
+            if self.n_kv_heads < 1 or self.n_heads % self.n_kv_heads != 0:
+                raise ValueError("n_heads must be divisible by n_kv_heads (>= 1)")
+            if self.n_kv_heads >= self.n_heads:
+                raise ValueError(
+                    "attn_impl='gqa' requires n_kv_heads < n_heads; "
+                    "use attn_impl='mha' for full KV heads"
+                )
 
         if self.norm_type not in {"rmsnorm", "layernorm"}:
             raise ValueError(f"unknown norm_type: {self.norm_type!r}")
 
         if self.pos_encoding not in {"learned", "rope"}:
             raise ValueError(f"unknown pos_encoding: {self.pos_encoding!r}")
+        if self.attn_impl == "mla" and self.pos_encoding != "rope":
+            raise ValueError(
+                "attn_impl='mla' requires pos_encoding='rope' "
+                "(learned positional embeddings are not supported with MLA)"
+            )
         if self.pos_encoding == "rope" and self.head_dim % 2 != 0:
             raise ValueError("RoPE needs an even head_dim")
 
@@ -85,8 +103,6 @@ class GPTConfig:
             raise ValueError("top_k must be in [1, n_experts]")
         if self.expert_inner_dim is not None and self.expert_inner_dim < 1:
             raise ValueError("expert_inner_dim must be >= 1")
-        if self.capacity_factor is not None and self.capacity_factor <= 0:
-            raise ValueError("capacity_factor must be > 0")
 
     @property
     def head_dim(self) -> int:

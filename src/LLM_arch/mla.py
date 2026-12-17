@@ -24,8 +24,9 @@ which is where the memory win comes from.
 Deliberate simplifications vs DeepSeek-V2 (documented, not hidden):
   - queries are full-rank: no W_dq/W_uq query compression (the cache win is on
     the KV side, which is what MLA exists for);
-  - no RMSNorm on ``c_kv``. Both choices keep the module exactly reducible to
-    plain MHA when ``kv_lora_rank == n_heads * d_nope`` -- see test_mla.py.
+  - RMSNorm on ``c_kv`` is optional (``kv_norm=True``); default off keeps the
+    module exactly reducible to plain MHA when
+    ``kv_lora_rank == n_heads * d_nope`` -- see test_mla.py.
 """
 
 import math
@@ -34,6 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .layers import RMSNorm
 from .rope import RotaryEmbedding
 
 
@@ -53,6 +55,7 @@ class MultiHeadLatentAttention(nn.Module):
         qk_rope_head_dim: int,
         qkv_bias: bool = False,
         rope: RotaryEmbedding | None = None,
+        kv_norm: bool = False,
     ):
         super().__init__()
         if d_out % n_heads != 0:
@@ -82,6 +85,7 @@ class MultiHeadLatentAttention(nn.Module):
             )
 
         self.rope = rope
+        self.kv_norm = RMSNorm(kv_lora_rank) if kv_norm else None
 
         # KV side: one compressed latent per token, plus a shared rope key.
         self.W_dkv = nn.Linear(d_in, kv_lora_rank, bias=qkv_bias)
@@ -117,6 +121,8 @@ class MultiHeadLatentAttention(nn.Module):
 
         # Compressed KV latent: the only thing an inference cache would store.
         c_kv = self.W_dkv(x)  # (B, T, r)
+        if self.kv_norm is not None:
+            c_kv = self.kv_norm(c_kv)
         k_nope = self.W_uk(c_kv).view(
             batch, n_tokens, self.n_heads, self.nope_head_dim
         )

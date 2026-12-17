@@ -19,7 +19,11 @@ HEAD_DIM = D_IN // N_HEADS  # 8
 
 
 def mla_module(
-    *, kv_lora_rank: int = 8, qk_rope_head_dim: int = 4, rope: bool = True
+    *,
+    kv_lora_rank: int = 8,
+    qk_rope_head_dim: int = 4,
+    rope: bool = True,
+    kv_norm: bool = False,
 ) -> MultiHeadLatentAttention:
     return MultiHeadLatentAttention(
         d_in=D_IN,
@@ -30,6 +34,7 @@ def mla_module(
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         rope=RotaryEmbedding(qk_rope_head_dim, 16) if rope and qk_rope_head_dim else None,
+        kv_norm=kv_norm,
     )
 
 
@@ -247,3 +252,30 @@ def test_cli_accepts_mla_and_propagates_its_widths():
     assert cfg.attn_impl == "mla"
     assert cfg.kv_lora_rank == 24
     assert cfg.qk_rope_head_dim == 8
+    assert cfg.mla_kv_norm is False
+
+
+def test_mla_kv_norm_flag_and_parameter_delta():
+    torch.manual_seed(0)
+    plain = mla_module(kv_norm=False)
+    normed = mla_module(kv_norm=True)
+    x = torch.randn(2, 6, D_IN)
+    assert normed(x).shape == x.shape
+    assert torch.isfinite(normed(x)).all()
+    assert sum(p.numel() for p in normed.parameters()) == (
+        sum(p.numel() for p in plain.parameters()) + 8  # one scale per rank dim
+    )
+    assert [n for n, _ in normed.named_parameters() if "kv_norm" in n] == [
+        "kv_norm.scale"
+    ]
+
+    args = parse_args(["--attn", "mla", "--mla-kv-norm"])
+    cfg = build_config(args, vocab_size=64)
+    assert cfg.mla_kv_norm is True
+
+
+def test_mla_cli_rejects_n_kv_heads_and_learned_positions():
+    with pytest.raises(ValueError, match="n-kv-heads"):
+        build_config(parse_args(["--attn", "mla", "--n-kv-heads", "2"]), vocab_size=64)
+    with pytest.raises(ValueError, match="rope"):
+        build_config(parse_args(["--attn", "mla", "--pos", "learned"]), vocab_size=64)

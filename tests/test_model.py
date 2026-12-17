@@ -23,6 +23,7 @@ def tiny_config(**overrides: Any) -> GPTConfig:
         drop_rate=0.0,
         pos_encoding="rope",
         expert_inner_dim=None,
+        attn_impl="mha",
     )
     base.update(overrides)
     return GPTConfig(**base)
@@ -55,9 +56,17 @@ def test_default_model_is_133_7m():
     assert 133.6e6 <= params <= 133.8e6
 
 
-def test_gqa_with_full_kv_heads_derives_mha():
-    cfg = tiny_config(n_kv_heads=4, attn_impl="gqa")
-    assert cfg.attn_impl == "mha"
+def test_gqa_with_full_kv_heads_is_rejected():
+    with pytest.raises(ValueError, match="gqa"):
+        tiny_config(n_kv_heads=4, attn_impl="gqa")
+
+
+def test_strict_config_validation_for_attention_and_removed_fields():
+    with pytest.raises(ValueError, match="n_kv_heads"):
+        tiny_config(attn_impl="mla", n_kv_heads=2)
+    with pytest.raises(ValueError, match="rope"):
+        tiny_config(attn_impl="mla", n_kv_heads=None, pos_encoding="learned")
+    assert "capacity_factor" not in GPTConfig().to_dict()
 
 
 def test_forward_shapes_for_learned_and_rope():

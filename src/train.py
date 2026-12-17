@@ -132,11 +132,27 @@ def evaluate(
 
 def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
     if args.attn == "mha":
-        n_kv_heads = args.n_heads
-    elif args.n_kv_heads is not None:
-        n_kv_heads = args.n_kv_heads
-    else:
-        n_kv_heads = max(1, args.n_heads // 4)
+        if args.n_kv_heads is not None:
+            raise ValueError(
+                "--n-kv-heads cannot be set with --attn mha "
+                "(use --attn gqa for grouped KV heads)"
+            )
+        n_kv_heads = None  # GPTConfig resolves MHA to n_heads
+    elif args.attn == "gqa":
+        n_kv_heads = (
+            args.n_kv_heads
+            if args.n_kv_heads is not None
+            else max(1, args.n_heads // 4)
+        )
+        if n_kv_heads == args.n_heads:
+            raise ValueError(
+                "--attn gqa requires --n-kv-heads < --n-heads; "
+                "use --attn mha for full KV heads"
+            )
+    else:  # mla
+        if args.n_kv_heads is not None:
+            raise ValueError("--n-kv-heads is not valid with --attn mla")
+        n_kv_heads = None
 
     return GPTConfig(
         vocab_size=vocab_size,
@@ -153,6 +169,7 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
         attn_impl=args.attn,
         kv_lora_rank=args.kv_lora_rank,
         qk_rope_head_dim=args.qk_rope_head_dim,
+        mla_kv_norm=args.mla_kv_norm,
         n_experts=args.n_experts,
         top_k=args.top_k,
         aux_loss_coef=args.aux_loss_coef,
@@ -365,6 +382,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="MLA decoupled rope slice (default: half a head, rounded to even)",
+    )
+    parser.add_argument(
+        "--mla-kv-norm",
+        action="store_true",
+        help="apply RMSNorm to the MLA compressed latent c_kv",
     )
 
     parser.add_argument("--n-experts", type=int, default=1)

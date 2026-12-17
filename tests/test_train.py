@@ -45,6 +45,7 @@ def test_training_smoke_run():
         n_layers=1,
         drop_rate=0.0,
         pos_encoding="rope",
+        attn_impl="mha",
         expert_inner_dim=None,
     )
     data = torch.randint(0, 64, (128,))
