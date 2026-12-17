@@ -30,6 +30,7 @@ def build_attention(
             qkv_bias=cfg.qkv_bias,
             rope=rope,
             kv_norm=cfg.mla_kv_norm,
+            attn_kernel=cfg.attn_kernel,
         )
     return Attention(
         d_in=cfg.emb_dim,
@@ -40,6 +41,7 @@ def build_attention(
         n_kv_heads=cfg.n_kv_heads,
         qkv_bias=cfg.qkv_bias,
         rope=rope,
+        attn_kernel=cfg.attn_kernel,
     )
 
 
@@ -55,6 +57,8 @@ class TransformerBlock(nn.Module):
                 n_experts=cfg.n_experts,
                 top_k=cfg.top_k,
                 inner_dim=cfg.expert_inner_dim,
+                dispatch=cfg.moe_dispatch,
+                collect_stats=cfg.expert_stats,
             )
         else:
             self.ff = FeedForward(cfg.emb_dim, cfg.expert_inner_dim)
@@ -109,6 +113,8 @@ class GPTModel(nn.Module):
 
         self.apply(self._init_weights)
         self.last_aux_loss: torch.Tensor | None = None
+        self.last_attn_backends: list[str] = []
+        self.last_moe_stats: list[dict] | None = None
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -137,13 +143,20 @@ class GPTModel(nn.Module):
         x = self.drop_emb(x)
 
         aux_total: torch.Tensor | None = None
-        for block in self.trf_blocks:
+        moe_stats: list[dict] = []
+        backends: list[str] = []
+        for layer_idx, block in enumerate(self.trf_blocks):
             x = block(x, position_offset)
+            backends.append(getattr(block.att, "last_backend", "unset"))
             if isinstance(block.ff, MoE):
                 aux = block.ff.last_aux_loss
                 if aux is not None:
                     aux_total = aux if aux_total is None else aux_total + aux
+                if block.ff.last_stats is not None:
+                    moe_stats.append({"layer": layer_idx, **block.ff.last_stats})
 
+        self.last_attn_backends = backends
+        self.last_moe_stats = moe_stats if moe_stats else None
         if aux_total is not None:
             self.last_aux_loss = aux_total / len(self.trf_blocks)
         else:

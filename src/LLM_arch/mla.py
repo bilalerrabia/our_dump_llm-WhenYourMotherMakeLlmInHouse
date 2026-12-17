@@ -35,6 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import sdpa as sdpa_ops
 from .layers import RMSNorm
 from .rope import RotaryEmbedding
 
@@ -56,6 +57,7 @@ class MultiHeadLatentAttention(nn.Module):
         qkv_bias: bool = False,
         rope: RotaryEmbedding | None = None,
         kv_norm: bool = False,
+        attn_kernel: str = "sdpa",
     ):
         super().__init__()
         if d_out % n_heads != 0:
@@ -86,6 +88,10 @@ class MultiHeadLatentAttention(nn.Module):
 
         self.rope = rope
         self.kv_norm = RMSNorm(kv_lora_rank) if kv_norm else None
+        if attn_kernel not in {"sdpa", "manual"}:
+            raise ValueError(f"unknown attention kernel {attn_kernel!r}")
+        self.attn_kernel = attn_kernel
+        self.last_backend = "unset"
 
         # KV side: one compressed latent per token, plus a shared rope key.
         self.W_dkv = nn.Linear(d_in, kv_lora_rank, bias=qkv_bias)
@@ -154,12 +160,17 @@ class MultiHeadLatentAttention(nn.Module):
         else:
             q, k = q_nope, k_nope
 
-        attn_scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        attn_scores = attn_scores.masked_fill(
-            self.mask[:n_tokens, :n_tokens], float("-inf")
+        dropout_p = self.dropout.p if self.training else 0.0
+        context = sdpa_ops.sdpa_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+            dropout_p=dropout_p,
+            enable_gqa=False,
+            kernel=self.attn_kernel,
         )
-
-        attn_weights = self.dropout(F.softmax(attn_scores, dim=-1))
-        context = (attn_weights @ v).transpose(1, 2).contiguous()
+        self.last_backend = sdpa_ops.LAST_BACKEND
+        context = context.transpose(1, 2).contiguous()
         context = context.view(batch, n_tokens, self.n_heads * self.v_head_dim)
         return self.out_proj(context)
