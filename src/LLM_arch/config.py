@@ -23,6 +23,7 @@ class GPTConfig:
     n_kv_heads: int = 3
     n_layers: int = 21
     drop_rate: float = 0.1
+    norm_type: str = "rmsnorm"  # "rmsnorm" | "layernorm"
     qkv_bias: bool = False
     pos_encoding: str = "rope"  # "learned" | "rope"
     rope_base: float = 10_000.0
@@ -48,6 +49,9 @@ class GPTConfig:
             raise ValueError("attn_impl='mha' requires n_kv_heads == n_heads")
         if self.attn_impl == "gqa" and self.n_kv_heads == self.n_heads:
             self.attn_impl = "mha"  # GQA with one group is plain MHA
+
+        if self.norm_type not in {"rmsnorm", "layernorm"}:
+            raise ValueError(f"unknown norm_type: {self.norm_type!r}")
 
         if self.pos_encoding not in {"learned", "rope"}:
             raise ValueError(f"unknown pos_encoding: {self.pos_encoding!r}")

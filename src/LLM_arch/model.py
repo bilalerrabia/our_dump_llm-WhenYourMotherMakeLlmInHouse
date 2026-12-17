@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from .attention import Attention
 from .config import GPTConfig
-from .layers import FeedForward, LayerNorm
+from .layers import FeedForward, make_norm
 from .mla import MultiHeadLatentAttention
 from .moe import MoE
 from .rope import RotaryEmbedding
@@ -57,8 +57,8 @@ class TransformerBlock(nn.Module):
             )
         else:
             self.ff = FeedForward(cfg.emb_dim, cfg.expert_inner_dim)
-        self.norm1 = LayerNorm(cfg.emb_dim)
-        self.norm2 = LayerNorm(cfg.emb_dim)
+        self.norm1 = make_norm(cfg.emb_dim, cfg.norm_type)
+        self.norm2 = make_norm(cfg.emb_dim, cfg.norm_type)
         self.drop_shortcut = nn.Dropout(cfg.drop_rate)
 
     def forward(self, x: torch.Tensor, position_offset: int = 0) -> torch.Tensor:
@@ -103,7 +103,7 @@ class GPTModel(nn.Module):
         self.trf_blocks = nn.ModuleList(
             [TransformerBlock(cfg, self.rope) for _ in range(cfg.n_layers)]
         )
-        self.final_norm = LayerNorm(cfg.emb_dim)
+        self.final_norm = make_norm(cfg.emb_dim, cfg.norm_type)
         self.out_head = nn.Linear(cfg.emb_dim, cfg.vocab_size, bias=False)
 
         self.apply(self._init_weights)

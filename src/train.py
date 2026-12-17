@@ -146,6 +146,7 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
         n_kv_heads=n_kv_heads,
         n_layers=args.n_layers,
         drop_rate=args.drop_rate,
+        norm_type=args.norm,
         qkv_bias=args.qkv_bias,
         pos_encoding=args.pos,
         rope_base=args.rope_base,
@@ -343,6 +344,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--n-kv-heads", type=int, default=None)
     parser.add_argument("--n-layers", type=int, default=21)
     parser.add_argument("--drop-rate", type=float, default=0.1)
+    parser.add_argument(
+        "--norm",
+        choices=["rmsnorm", "layernorm"],
+        default="rmsnorm",
+        help="normalization type for block and final norms",
+    )
     parser.add_argument("--qkv-bias", action="store_true")
     parser.add_argument("--pos", choices=["learned", "rope"], default="rope")
     parser.add_argument("--rope-base", type=float, default=10_000.0)
