@@ -3,14 +3,14 @@ name = "our-llm"
 version = "0.1.0"
 description = "From-scratch GPT with RoPE, GQA and MoE"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.10"
 dependencies = [
     "ebooklib>=0.21",
     "numpy>=2.5.4",
     "pypdf>=7.3.0",
     "python-docx>=1.2.0",
     "regex>=2026.7.19",
-    "torch>=2.14.1",
+    "torch>=2.4",
     "tqdm>=4.70.0",
 ]
 
