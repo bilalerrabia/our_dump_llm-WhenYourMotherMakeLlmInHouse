@@ -11,12 +11,15 @@ joins documents with a blank line, and skips unsupported/unparseable/empty files
 with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` holds run comparisons.
 
 ## Modern model stack (canonical: `src/LLM_arch/`)
-- `config.py` — `GPTConfig` dataclass. Validates divisibility, derives `attn_impl`
-  from `n_kv_heads` (equal -> mha, fewer -> gqa); `pos_encoding` in {learned, rope};
-  MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`); MLA fields
-  (`kv_lora_rank` -> `emb_dim // 4`, `qk_rope_head_dim` -> half a head, even).
-  Default model is 133.7M: d=768, 21 layers, 12 heads, 3 KV heads, GELU FFN
-  inner 3120, vocab 1256; RoPE + GQA. MHA stays available for baselines.
+- `config.py` — `GPTConfig` dataclass. Strict validation: `attn_impl` is explicit
+  (`mha` requires n_kv_heads None/equal, `gqa` requires n_kv_heads < n_heads with no
+  silent mha rewrite, `mla` requires n_kv_heads None and pos_encoding="rope");
+  `pos_encoding` in {learned, rope}; `norm_type` in {rmsnorm, layernorm} (default
+  rmsnorm); MoE fields (`n_experts`, `top_k`, `aux_loss_coef`, `expert_inner_dim`);
+  MLA fields (`kv_lora_rank` -> `emb_dim // 4`, `qk_rope_head_dim` -> half a head,
+  even, `mla_kv_norm` default False); `capacity_factor` removed. Default model is
+  133.7M-class (133,664,496 with RMSNorm): d=768, 21 layers, 12 heads, 3 KV heads,
+  GELU FFN inner 3120, vocab 1256, dropout 0.0; RoPE + GQA. MHA stays available.
 - `rope.py` — `RotaryEmbedding` (split-half / Llama convention), precomputed cos/sin
   cache, `position_offset` for future KV-cache decoding.
 - `attention.py` — one `Attention` class: `n_kv_heads < n_heads` is GQA (KV expanded
@@ -27,10 +30,14 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `c_kv` (`kv_lora_rank` dims) plus a shared decoupled rotary key
   (`qk_rope_head_dim`), both up-projected per head; values keep `d_nope` per head and
   `out_proj` maps `n_heads * d_nope` back to d. Deliberate deviations from
-  DeepSeek-V2: full-rank queries (no `W_dq`/`W_uq`) and no RMSNorm on `c_kv`, which
-  keep the exact MHA reduction test. Cache is `kv_lora_rank + qk_rope_head_dim` per
-  token per layer; `n_kv_heads` is unused.
-- `layers.py` — `LayerNorm`, `GELU` (tanh approximation), dense `FeedForward`.
+  DeepSeek-V2: full-rank queries (no `W_dq`/`W_uq`); RMSNorm on `c_kv` is optional
+  via `--mla-kv-norm` (default off, preserves exact MHA reduction test). Cache is
+  `kv_lora_rank + qk_rope_head_dim` per token per layer; MLA has no KV heads
+  (`n_kv_heads=None`) and requires `--pos rope`.
+- `layers.py` — `RMSNorm` (default, scale only, eps 1e-6), `LayerNorm` (optional
+  `--norm layernorm`), `make_norm`, `GELU` (tanh approximation), dense `FeedForward`.
+- `presets.py` — cache-matched GQA/MLA pairs (n_kv 1/2/3/6 <-> rank 96/224/352/736,
+  rope 32) with `assert_cache_pair` and `assert_same_except_attention`.
 - `moe.py` — `Router` (top-k, renormalized), `MoE` (per-expert dispatch + weighted
   combine), `load_balancing_loss` (Switch-style; uniform routing -> 1.0).
 - `model.py` — `TransformerBlock` (pre-norm, residuals), `GPTModel`; `last_aux_loss`
@@ -43,10 +50,12 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 - `src/train.py` — tiny training/eval CLI. Trains/loads a small tokenizer, caches
   vocab + encoded ids under `artifacts/`, random-window batches, AdamW with
   warmup+cosine, grad clip, periodic eval, metrics JSON under `results/`.
-  `--tokenizer-only` stops after tokenization; `--retokenize` ignores the caches.
-  `load_text()` delegates to `src/corpus.load_corpus()`, so `--data` accepts any
-  supported document or a directory of them.
-  Example: `uv run python src/train.py --steps 200`
+  Defaults: `--drop-rate 0.0`, `--norm rmsnorm`, `--weight-decay 0.1`,
+  `--beta2 0.95`; `build_param_groups` decays only `nn.Linear` weights (no decay
+  on biases, embeddings, norms). `--tokenizer-only` stops after tokenization;
+  `--retokenize` ignores the caches. `load_text()` delegates to
+  `src/corpus.load_corpus()`, so `--data` accepts any supported document or a
+  directory of them. Example: `uv run python src/train.py --steps 200`
 - `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
 
 ## Classic pipeline (unchanged)
@@ -58,12 +67,15 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 96 tests.
+- Test: `make test` (`uv run pytest -q`) — 126 tests.
 - Train: `make train` or the example above. Compare: `make compare`.
+- Matching: `python -m src.match_configs --vocab-size 8193 --provisional`
+  (writes `results/matching_PROVISIONAL.{json,md}`; vocab size undecided).
 - Corpus report: `make corpus` (`uv run python -m src.corpus data`).
 - Classic demo: `make` / `uv run python main.py`.
-- Python 3.14.4, torch 2.14.1 (CPU-only here), uv-managed. `[tool.uv] package =
-  false` keeps `uv add`/`uv sync` from trying to build a `src/our_llm` wheel.
+- Supported Python >= 3.10, torch >= 2.4 (`requirements-colab.txt` for Colab, pip
+  only, no uv). Local verification used Python 3.14.4, torch 2.16.0+cpu, uv-managed.
+  `[tool.uv] package = false` keeps `uv add`/`uv sync` from building a wheel.
 
 ## Results so far (tiny 1.1M-param era; 2 seeds, 200 steps, dd.txt, 1000 merges)
 - learned PE + MHA: val 6.117, 1.130M params, 512 KB KV cache
@@ -99,15 +111,20 @@ sessions (5.1k-11.8k on the same box while other work ran).
   when faking small models. The old 200-step table rows used `FeedForward`'s
   `4*d` default (JSON says `expert_inner_dim: null`), so reproduce them at
   d=128 with `--expert-inner-dim 512`.
-- MLA ignores `n_kv_heads`; `compare.py` prints `--` in the kv column for it and
-  `kv_cache_bytes()` now sums each module's `cache_values_per_token()`.
+- MLA has no KV heads (`n_kv_heads=None`); `compare.py` prints `--` in the kv column
+  for it and `kv_cache_bytes()` sums each module's `cache_values_per_token()`.
+  Setting `--n-kv-heads` with `--attn mha` or `--attn mla` raises an error.
 - RoPE is relative: shifting `position_offset` rotates q and k together, so scores
   (and outputs) are unchanged. Never conclude "RoPE is inert" from that; compare a
   model with the rope table against the same weights without one.
 - `artifacts/` and `results/` are gitignored generated output.
-- Tests import as `from src.LLM_arch...`; `tests/conftest.py` makes `src` importable.
+- Tests import as `from src.LLM_arch...`; `pyproject.toml` sets `pythonpath = ["."]`
+  (`tests/conftest.py` is only a comment).
 - `.env` holds an API key — never commit it.
-- MoE capacity factor / token dropping is not implemented; MLA is phase 5 (config raises).
+- MoE capacity factor / token dropping is not implemented; the dead `capacity_factor`
+  config field was removed. MLA is phase 5 but implemented (`--attn mla`).
+- Old Results rows above were produced before RMSNorm/dropout-0/weight-decay defaults;
+  do not mix them with new Stage 1 runs.
 - CPU timings vary with machine load; compare tok/s only within the same session.
 - Default 133.7M training state is ~2.2 GB fp32 (weights + grads + Adam); this
   box has 7.6 GB total RAM, so free memory before a real run.

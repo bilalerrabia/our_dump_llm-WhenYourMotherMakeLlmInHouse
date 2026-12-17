@@ -8,10 +8,16 @@ come from plain text, Markdown, PDF, DOCX and EPUB files.
 
 ## Setup
 
-Requires [uv](https://docs.astral.sh/uv/) and Python >= 3.14.
+Requires Python >= 3.10 and PyTorch >= 2.4. Locally with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync
+```
+
+On Google Colab (no uv required), install the extras and use the runtime's preinstalled CUDA torch:
+
+```bash
+pip install -r requirements-colab.txt
 ```
 
 ## Test
@@ -46,10 +52,12 @@ tokenizer on every file under `data/` (currently `dd.txt`, 1000 merges by
 default), caches the vocabulary and encoded token ids under `artifacts/`, then
 trains the model. Later runs reuse the cache. Shortcut: `make train` (default
 settings). Training shows a tqdm progress bar with live loss/aux/lr values.
-The default model is 133.7M parameters (d=768, 21 layers, 12 heads, 3 KV heads,
-GELU FFN width 3120); the exact count depends on the tokenizer vocabulary
-(1,256 at 1,000 merges). The fp32 training state is ~2.2 GB; free memory first
-(7.6 GB total on this box).
+The default model is 133.7M-class (133,664,496 parameters with RMSNorm, d=768,
+21 layers, 12 heads, 3 KV heads, GELU FFN width 3120); the exact count depends
+on the tokenizer vocabulary (1,256 at 1,000 merges). Pretraining defaults are
+`--drop-rate 0.0`, `--norm rmsnorm`, `--weight-decay 0.1` (decay only on Linear
+weights; none on biases, embeddings or norms) and `--beta2 0.95`. The fp32
+training state is ~2.2 GB; free memory first (7.6 GB total on this box).
 
 ### Train the tokenizer only
 
@@ -89,7 +97,11 @@ first run does both and later runs reuse the cache. Changing `--merges`,
 | `--batch-size` | `8` | batch size |
 | `--context-length` | `128` | sequence length |
 | `--emb-dim` / `--n-layers` | `768` / `21` | model width / depth |
-| `--n-heads` / `--n-kv-heads` | `12` / `3` | query / KV heads (GQA; ignored by MLA) |
+| `--n-heads` / `--n-kv-heads` | `12` / `3` (GQA) | query / KV heads; omit `--n-kv-heads` for MHA/MLA (setting it raises an error) |
+| `--norm` | `rmsnorm` | block/final normalization (`rmsnorm` or `layernorm` ablation) |
+| `--mla-kv-norm` | off | optional RMSNorm on the MLA compressed latent `c_kv` |
+| `--drop-rate` | `0.0` | embedding/attention/residual dropout |
+| `--weight-decay` | `0.1` | AdamW decay, applied only to Linear weights |
 | `--kv-lora-rank` | `emb_dim // 4` | MLA KV latent width |
 | `--qk-rope-head-dim` | half a head (even) | MLA decoupled RoPE slice |
 | `--expert-inner-dim` | `3120` | FFN inner width (dense and experts) |
@@ -105,14 +117,21 @@ Examples:
 uv run python src/train.py --steps 200
 
 # MHA baseline, learned positions
-uv run python src/train.py --attn mha --n-kv-heads 4 --pos learned --out results/mha.json
+uv run python src/train.py --attn mha --pos learned --out results/mha.json
 
 # MoE: 4 experts, top-2
 uv run python src/train.py --n-experts 4 --top-k 2 --out results/moe.json
 
-# MLA: compressed KV latent + decoupled RoPE
+# MLA: compressed KV latent + decoupled RoPE (--pos rope is required)
 uv run python src/train.py --attn mla --out results/mla.json
 ```
+
+Config validation is strict: `--attn gqa` requires `n_kv_heads < n_heads`
+(no implicit GQA-to-MHA conversion), `--n-kv-heads` is rejected for
+`--attn mha` and `--attn mla`, and `--attn mla --pos learned` raises an error.
+Use `python -m src.match_configs --vocab-size 8193 --provisional` to search
+`--expert-inner-dim` for a 133.7M target; cache-matched pairs live in
+`src/LLM_arch/presets.py` (`assert_cache_pair`, `assert_same_except_attention`).
 
 MLA keeps `kv_lora_rank + qk_rope_head_dim` values per token per layer instead
 of `2 * n_kv_heads * head_dim`, so its cache is much smaller than GQA's; the
@@ -138,8 +157,10 @@ make    # uv sync + main.py: tokenize -> sliding windows -> embeddings
 
 - `src/tokenizer.py`, `src/data_loader.py`, `src/embedding.py` — pure Python
 - `src/corpus.py` — document ingestion (txt/md/rst/pdf/docx/epub -> text)
-- `src/LLM_arch/` — GPT model, RoPE, GQA attention, MoE, config
+- `src/LLM_arch/` — GPT model, RoPE, GQA/MLA attention, MoE, config, cache presets
+- `src/match_configs.py` — meta-device parameter matching for dense/MoE variants
 - `src/train.py`, `src/compare.py` — training and comparison harness
+- `requirements-colab.txt` — extra Colab dependencies (pip, no uv; uses Colab torch)
 - `PLAN.md` — roadmap; `AGENT.md` — project memory; `results/summary.md` — comparisons
 
 Generated `artifacts/` (tokenizer/ids caches) and `results/` are gitignored.
