@@ -22,7 +22,7 @@ class GPTConfig:
     n_heads: int = 12
     n_kv_heads: int | None = None
     n_layers: int = 21
-    drop_rate: float = 0.1
+    drop_rate: float = 0.0
     norm_type: str = "rmsnorm"  # "rmsnorm" | "layernorm"
     qkv_bias: bool = False
     pos_encoding: str = "rope"  # "learned" | "rope"

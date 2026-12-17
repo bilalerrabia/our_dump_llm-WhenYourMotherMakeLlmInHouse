@@ -177,6 +177,32 @@ def build_config(args: argparse.Namespace, vocab_size: int) -> GPTConfig:
     )
 
 
+def build_param_groups(model: torch.nn.Module, weight_decay: float) -> list[dict]:
+    """Split params into decayed Linear weights and everything else.
+
+    Weight decay applies only to ``nn.Linear`` weight matrices. Biases,
+    embeddings, and normalization parameters (RMSNorm/LayerNorm) are in the
+    zero-decay group.
+    """
+    decay_ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear):
+            decay_ids.add(id(module.weight))
+    decay: list[torch.nn.Parameter] = []
+    no_decay: list[torch.nn.Parameter] = []
+    for _, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if id(param) in decay_ids:
+            decay.append(param)
+        else:
+            no_decay.append(param)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
 def train_model(
     cfg: GPTConfig,
     train_data: torch.Tensor,
@@ -194,6 +220,7 @@ def train_model(
     log_every: int = 20,
     show_progress: bool = True,
     checkpoint_path: str | None = None,
+    beta2: float = 0.95,
 ) -> tuple[dict, GPTModel]:
     torch.manual_seed(seed)
     model = GPTModel(cfg).to(device)
@@ -207,7 +234,9 @@ def train_model(
     )
 
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95)
+        build_param_groups(model, weight_decay),
+        lr=lr,
+        betas=(0.9, beta2),
     )
     warmup = max(1, steps // 20)
 
@@ -314,6 +343,7 @@ def train_model(
         "batch_size": batch_size,
         "lr": lr,
         "weight_decay": weight_decay,
+        "beta2": beta2,
         "grad_clip": grad_clip,
         "seed": seed,
         "device": str(device),
@@ -347,7 +377,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--beta2", type=float, default=0.95)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-batches", type=int, default=10)
@@ -360,7 +391,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--n-heads", type=int, default=12)
     parser.add_argument("--n-kv-heads", type=int, default=None)
     parser.add_argument("--n-layers", type=int, default=21)
-    parser.add_argument("--drop-rate", type=float, default=0.1)
+    parser.add_argument("--drop-rate", type=float, default=0.0)
     parser.add_argument(
         "--norm",
         choices=["rmsnorm", "layernorm"],
@@ -436,6 +467,7 @@ def main(argv: list[str] | None = None) -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        beta2=args.beta2,
         grad_clip=args.grad_clip,
         eval_every=args.eval_every,
         eval_batches=args.eval_batches,
