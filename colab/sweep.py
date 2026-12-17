@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.LLM_arch.presets import CACHE_PAIRS, MHA_REFERENCE, attention_kwargs
+from src.drive_sync import directory_bytes
 from src.match_configs import match_inner_dim
 
 DEFAULT_SEEDS = (123,)
@@ -38,6 +39,75 @@ MAIN_PRESET = "gqa2_mla224"
 SWEEP_PRESETS = ("gqa1_mla96", "gqa3_mla352", "gqa6_mla736")
 DEFAULT_TOTAL_TOKENS = 2_600_000_000
 DEFAULT_SWEEP_TOTAL_TOKENS = 200_000_000
+MAIN_VARIANTS = ("mha", "gqa", "mla")
+
+
+def _flatten_csv(values) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out: list[str] = []
+    for value in values:
+        for part in str(value).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def validate_sweep_presets(presets) -> list[str]:
+    """Validate a subset of SWEEP_PRESETS (order preserved, duplicates dropped)."""
+    chosen = _flatten_csv(presets) if presets is not None else []
+    if not chosen:
+        return list(SWEEP_PRESETS)
+    seen: list[str] = []
+    for preset in chosen:
+        if preset not in SWEEP_PRESETS:
+            allowed = ", ".join(SWEEP_PRESETS)
+            raise ValueError(
+                f"unknown sweep preset {preset!r}; choose from: {allowed}"
+            )
+        if preset not in seen:
+            seen.append(preset)
+    return seen
+
+
+def apply_run_order(plan: list[dict], run_order) -> list[dict]:
+    """Reorder plan entries by stated variant order or explicit run names.
+
+    ``--run-order gqa,mla,mha`` executes all runs of each variant grouped in
+    that order (stable within a variant, so seeds keep their order);
+    ``--run-order <run1>,<run2>,...`` orders explicit run names. Runs are still
+    launched one subprocess at a time.
+    """
+    tokens = _flatten_csv(run_order)
+    if not tokens:
+        return plan
+    if len(set(tokens)) != len(tokens):
+        raise ValueError(f"duplicate entries in --run-order: {tokens}")
+    present_variants = {entry["variant"] for entry in plan}
+    names = {run_name(entry): entry for entry in plan}
+    if all(token in MAIN_VARIANTS for token in tokens):
+        missing = sorted(present_variants - set(tokens))
+        if missing:
+            raise ValueError(
+                f"--run-order must list every variant present in the plan; "
+                f"missing: {', '.join(missing)}"
+            )
+        rank = {variant: idx for idx, variant in enumerate(tokens)}
+        return sorted(plan, key=lambda entry: rank.get(entry["variant"], len(tokens)))
+    if all(token in names for token in tokens):
+        missing = sorted(set(names) - set(tokens))
+        if missing:
+            raise ValueError(
+                f"--run-order is missing runs: {', '.join(missing)}"
+            )
+        return [names[token] for token in tokens]
+    raise ValueError(
+        "--run-order entries must all be variant names (mha,gqa,mla) or all be "
+        f"exact run names; got: {tokens}"
+    )
 
 
 def parse_spec(spec: str) -> dict:
@@ -251,10 +321,12 @@ def build_train_command(
         "--save-every-min",
         str(config["save_every_min"]),
         "--sync-keep-last",
-        "2",
+        str(config.get("sync_keep_last", 2)),
         "--sync-max-gb",
         str(config["sync_max_gb"]),
     ]
+    if config.get("warmup_steps") is not None:
+        cmd += ["--warmup-steps", str(config["warmup_steps"])]
     if attn.get("n_kv_heads") is not None:
         cmd += ["--n-kv-heads", str(attn["n_kv_heads"])]
     if attn["attn_impl"] == "mla":
@@ -274,11 +346,13 @@ def build_run_plan(
     runs: list[str] | None,
     seeds=DEFAULT_SEEDS,
     sweep_seeds=DEFAULT_SWEEP_SEEDS,
+    sweep_presets=None,
     include_sweep: bool = False,
     total_tokens: int = DEFAULT_TOTAL_TOKENS,
     sweep_total_tokens: int = DEFAULT_SWEEP_TOTAL_TOKENS,
 ) -> list[dict]:
     """Expand run specs into entries with their token budget."""
+    presets = validate_sweep_presets(sweep_presets)
     plan: list[dict] = []
     if runs:
         for spec in runs:
@@ -291,7 +365,7 @@ def build_run_plan(
         entry["total_tokens"] = int(total_tokens)
         plan.append(entry)
     if include_sweep:
-        for spec in sweep_run_specs(sweep_seeds):
+        for spec in sweep_run_specs(sweep_seeds, presets=presets):
             entry = parse_spec(spec)
             entry["total_tokens"] = int(sweep_total_tokens)
             plan.append(entry)
@@ -334,6 +408,7 @@ def sweep(args: argparse.Namespace) -> dict:
         "global_batch_tokens": args.global_batch_tokens,
         "lr": args.lr,
         "lr_min_frac": args.lr_min_frac,
+        "warmup_steps": args.warmup_steps,
         "weight_decay": args.weight_decay,
         "eval_every": args.eval_every,
         "eval_batches": args.eval_batches,
@@ -341,6 +416,7 @@ def sweep(args: argparse.Namespace) -> dict:
         "precision": args.precision,
         "device": args.device,
         "save_every_min": args.save_every_min,
+        "sync_keep_last": args.sync_keep_last,
         "sync_max_gb": args.sync_max_gb,
         "kv_lora_rank_override": args.kv_lora_rank_override,
         "qk_rope_head_dim_override": args.qk_rope_head_dim_override,
@@ -352,10 +428,12 @@ def sweep(args: argparse.Namespace) -> dict:
         runs=runs_list,
         seeds=args.seeds,
         sweep_seeds=args.sweep_seeds,
+        sweep_presets=args.sweep_presets,
         include_sweep=args.include_sweep,
         total_tokens=args.total_tokens,
         sweep_total_tokens=args.sweep_total_tokens,
     )
+    plan = apply_run_order(plan, args.run_order)
     results = []
     for entry in plan:
         name = run_name(entry)
@@ -409,7 +487,28 @@ def sweep(args: argparse.Namespace) -> dict:
         )
         if status == "failed":
             break
-    payload = {"runs": results, "total_tokens": args.total_tokens}
+    drive_bytes: dict[str, int] = {}
+    for row in results:
+        used = directory_bytes(row["sync_dir"])
+        row["drive_bytes"] = used
+        drive_bytes[row["run"]] = used
+        print(
+            f"[drive] {row['run']}: {used:,} bytes "
+            f"({used / 1024**3:.3f} GiB) in {row['sync_dir']}"
+        )
+    total_drive_bytes = int(sum(drive_bytes.values()))
+    print(
+        f"[drive] total: {total_drive_bytes:,} bytes "
+        f"({total_drive_bytes / 1024**3:.3f} GiB)"
+    )
+    payload = {
+        "runs": results,
+        "total_tokens": args.total_tokens,
+        "run_order": _flatten_csv(args.run_order) or None,
+        "sweep_presets": validate_sweep_presets(args.sweep_presets),
+        "sweep_seeds": list(args.sweep_seeds),
+        "drive_bytes": {"runs": drive_bytes, "total_bytes": total_drive_bytes},
+    }
     out_path = work_dir / "sweep_summary.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = str(out_path) + ".tmp"
@@ -430,6 +529,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
     parser.add_argument(
         "--sweep-seeds", type=int, nargs="+", default=list(DEFAULT_SWEEP_SEEDS)
+    )
+    parser.add_argument(
+        "--sweep-presets",
+        nargs="+",
+        default=None,
+        metavar="PRESET",
+        help=(
+            "subset of short-budget sweep presets: "
+            + ", ".join(SWEEP_PRESETS)
+            + " (comma-separated or space-separated; default all)"
+        ),
+    )
+    parser.add_argument(
+        "--run-order",
+        default=None,
+        help=(
+            "comma-separated execution order: variant names (e.g. mha,gqa,mla) "
+            "or exact run names; runs still execute one at a time"
+        ),
     )
     parser.add_argument("--include-sweep", action="store_true")
     parser.add_argument("--work-dir", default="/content/work")
@@ -452,6 +570,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--global-batch-tokens", type=int, default=131072)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-min-frac", type=float, default=0.1)
+    parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--eval-batches", type=int, default=64)
@@ -459,6 +578,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--precision", default="fp16")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--save-every-min", type=float, default=15.0)
+    parser.add_argument("--sync-keep-last", type=int, default=2)
     parser.add_argument("--sync-max-gb", type=float, default=3.7)
     parser.add_argument("--kv-lora-rank-override", type=int, default=None)
     parser.add_argument("--qk-rope-head-dim-override", type=int, default=None)
