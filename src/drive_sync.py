@@ -29,7 +29,7 @@ from src.data_format import atomic_write_bytes, atomic_write_json
 
 SYNC_STATE_NAME = "sync_state.json"
 SYNC_CKPT_DIRNAME = "checkpoints"
-DEFAULT_SYNC_MAX_BYTES = int(3.7 * 1e9)
+DEFAULT_SYNC_MAX_BYTES = int(3.7 * 1024**3)  # 3.7 GiB (~3.97 GB decimal)
 DEFAULT_SYNC_KEEP_LAST = 2
 _CHUNK = 1 << 20
 
