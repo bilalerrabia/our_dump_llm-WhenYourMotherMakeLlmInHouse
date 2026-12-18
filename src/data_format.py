@@ -203,6 +203,31 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("resume_state.train_tokens is inconsistent")
     if manifest["resume_state"]["val_tokens"] != manifest["val_tokens"]:
         raise ValueError("resume_state.val_tokens is inconsistent")
+    # Stage 6 optional chunk/source metadata (backwards compatible when absent).
+    if "document_offset" in manifest:
+        value = manifest["document_offset"]
+        if not isinstance(value, int) or value < 0:
+            raise ValueError("document_offset must be a non-negative int")
+    if "text_field" in manifest:
+        value = manifest["text_field"]
+        if not isinstance(value, str) or not value:
+            raise ValueError("text_field must be a non-empty string")
+    if "val_fixed" in manifest and not isinstance(manifest["val_fixed"], bool):
+        raise ValueError("val_fixed must be a bool")
+    if "val_hash_rate" in manifest:
+        value = manifest["val_hash_rate"]
+        if not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+            raise ValueError("val_hash_rate must be in [0, 1]")
+    if manifest.get("shard_range") is not None:
+        pair = manifest["shard_range"]
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(v, int) for v in pair)
+            or pair[0] < 0
+            or pair[1] <= pair[0]
+        ):
+            raise ValueError("shard_range must be [start, end] with 0 <= start < end")
 
 
 def read_manifest(path: str) -> dict:
@@ -239,6 +264,15 @@ def compute_manifest_hash(manifest: dict) -> str:
         if val is None
         else [val["path"], val["tokens"], val["sha256"]],
     }
+    for optional_key in (
+        "document_offset",
+        "text_field",
+        "val_fixed",
+        "val_hash_rate",
+        "shard_range",
+    ):
+        if optional_key in manifest:
+            payload[optional_key] = manifest[optional_key]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return sha256_bytes(encoded)
 

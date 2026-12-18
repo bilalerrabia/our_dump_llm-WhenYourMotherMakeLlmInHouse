@@ -12,6 +12,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -41,6 +42,7 @@ def iter_texts(
     max_docs: int | None = None,
     text_file: str | None = None,
     stats: dict | None = None,
+    text_field: str = "text",
 ):
     """Yield texts from a local file or the streaming dataset until budget."""
     stats = stats if stats is not None else {}
@@ -62,7 +64,7 @@ def iter_texts(
         dataset, name=dataset_config, split=split, streaming=True
     )
     for record in stream:
-        text = record.get("text")
+        text = record.get(text_field)
         if not isinstance(text, str):
             continue
         if sample_bytes is not None and stats["bytes"] >= sample_bytes:
@@ -78,10 +80,20 @@ def iter_texts(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default=DEFAULT_DATASET)
-    parser.add_argument("--dataset-config", default=DEFAULT_DATASET_CONFIG)
+    parser.add_argument(
+        "--dataset-config", "--config", dest="dataset_config",
+        default=DEFAULT_DATASET_CONFIG,
+    )
+    parser.add_argument(
+        "--text-field",
+        default="text",
+        help="record field containing document text (default: text)",
+    )
     parser.add_argument("--split", default="train")
     parser.add_argument(
         "--sample-mb",
+        "--sample-size-mb",
+        dest="sample_mb",
         type=float,
         default=300.0,
         help="megabytes of UTF-8 text to stream (1e6 bytes per MB)",
@@ -95,6 +107,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
     parser.add_argument("--min-frequency", type=int, default=2)
     parser.add_argument("--eos-token", default=EOS_TOKEN)
+    parser.add_argument(
+        "--info-out",
+        default=None,
+        help="optional path to write tokenizer metadata incl. sha256 tokenizer hash",
+    )
     parser.add_argument(
         "--out",
         default="artifacts/tokenizer.json",
@@ -117,6 +134,7 @@ def main(argv: list[str] | None = None) -> dict:
         max_docs=args.max_docs,
         text_file=args.text_file,
         stats=stats,
+        text_field=args.text_field,
     )
     started = time.perf_counter()
     tokenizer = train_byte_level_bpe(
@@ -130,6 +148,10 @@ def main(argv: list[str] | None = None) -> dict:
     info = {
         "path": args.out,
         "sha256": digest,
+        "dataset": args.dataset,
+        "dataset_config": args.dataset_config,
+        "text_field": args.text_field,
+        "sample_mb": args.sample_mb,
         "vocab_size": args.vocab_size,
         "eos_token": args.eos_token,
         "eos_token_id": args.vocab_size - 1,
@@ -146,6 +168,12 @@ def main(argv: list[str] | None = None) -> dict:
     )
     print(f"[tokenizer] saved -> {args.out}")
     print(f"[tokenizer] sha256 {digest}")
+    if getattr(args, "info_out", None):
+        os.makedirs(os.path.dirname(os.path.abspath(args.info_out)) or ".", exist_ok=True)
+        with open(args.info_out, "w", encoding="utf-8") as handle:
+            json.dump(info, handle, indent=2)
+            handle.write("\n")
+        print(f"[tokenizer] info -> {args.info_out}")
     print(
         f"[tokenizer] train+stream {info['elapsed_s']}s "
         f"({info['bytes_per_s']:,} bytes/s)"

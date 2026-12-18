@@ -266,6 +266,69 @@ def render_markdown(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _latex_escape(text) -> str:
+    return (
+        str(text)
+        .replace("\\", "\\textbackslash{}")
+        .replace("_", "\\_")
+        .replace("%", "\\%")
+        .replace("&", "\\&")
+        .replace("#", "\\#")
+    )
+
+
+def render_latex(payload: dict) -> str:
+    """Booktabs LaTeX table for the parameter matching rows."""
+    lines = [
+        f"% vocab size used: {payload['vocab_size']}",
+        f"% status: {payload['status']} | target params: {payload['target_params']:,}"
+        f" | inner_dim step: {payload['inner_step']}",
+        "\\begin{table}[ht]",
+        "\\centering",
+        "\\small",
+        "\\begin{tabular}{l r r r r r r}",
+        "\\toprule",
+        "attention & n\\_kv/rank & d\\_r & inner dim & total params & "
+        "active params & KV cache elements/token/layer \\\\",
+        "\\midrule",
+    ]
+    for row in payload["rows"]:
+        variant = row.get("variant", "")
+        model = row.get("model_type")
+        attention = f"{model} {variant}" if model else str(variant)
+        if variant == "mla":
+            n_kv_rank = row.get("kv_lora_rank")
+            d_r = row.get("qk_rope_head_dim")
+        else:
+            n_kv_rank = row.get("n_kv_heads")
+            d_r = None
+        lines.append(
+            " & ".join(
+                [
+                    _latex_escape(attention),
+                    "--" if n_kv_rank is None else str(int(n_kv_rank)),
+                    "--" if d_r is None else str(int(d_r)),
+                    str(int(row["expert_inner_dim"])),
+                    str(int(row["total_params"])),
+                    str(int(row["active_params"])),
+                    str(int(row["cache_elements_per_token_per_layer"])),
+                ]
+            )
+            + " \\\\"
+        )
+    lines += [
+        "\\bottomrule",
+        "\\end{tabular}",
+        "\\caption{Parameter-matched attention variants (vocab size "
+        f"{_latex_escape(str(payload['vocab_size']))}; n\\_kv/rank and d\\_r are "
+        "the KV heads and decoupled RoPE dims, cache elements per token per layer).",
+        "\\label{tab:matching}",
+        "\\end{table}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-params", type=int, default=DEFAULT_TARGET)
@@ -295,6 +358,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--out", default=None)
     parser.add_argument("--out-md", default=None)
+    parser.add_argument("--out-tex", default=None)
     parser.add_argument("--strict", action="store_true")
     return parser.parse_args(argv)
 
@@ -358,16 +422,26 @@ def main(argv: list[str] | None = None) -> dict:
             "results",
             "matching_PROVISIONAL.md" if args.provisional else "matching.md",
         )
+    out_tex = args.out_tex
+    if out_tex is None:
+        out_tex = os.path.join(
+            "results",
+            "matching_PROVISIONAL.tex" if args.provisional else "matching.tex",
+        )
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     os.makedirs(os.path.dirname(out_md) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(out_tex) or ".", exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
     with open(out_md, "w", encoding="utf-8") as f:
         f.write(render_markdown(payload))
+    with open(out_tex, "w", encoding="utf-8") as f:
+        f.write(render_latex(payload))
 
     print(f"[matching] {len(rows)} rows | status={status} | all_within={all_within}")
     print(f"[matching] json -> {out}")
     print(f"[matching] markdown -> {out_md}")
+    print(f"[matching] latex -> {out_tex}")
     if args.strict and not all_within:
         raise SystemExit("some rows exceed the allowed parameter difference")
     return payload

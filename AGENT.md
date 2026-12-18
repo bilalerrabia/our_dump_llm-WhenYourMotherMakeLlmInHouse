@@ -97,6 +97,17 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   per-row OOM), `src/compare.py` extended (load_summaries + JSONL, markdown/LaTeX,
   4 vector PDF figures in Okabe-Ito palette), `scripts/stage4_cpu_suite.py` (tiny
   CPU end-to-end sweep -> bench -> compare).
+- Stage 6 harness: `src/match_configs.py --out-tex` (booktabs table, vocab
+  header comment), `src/prepare_data.py` chunked FineWeb-Edu support
+  (`--config/--text-field/--skip-docs/--val-from/--shard-range`, default
+  `--max-tokens 1.3B`; manifest records document_offset/text_field/
+  tokenizer_hash/val_fixed; doc-hash val excluded from train),
+  `ChunkedBatchLoader` + `train.py --data-manifests` (ordered chunks, global
+  no-replacement permutation, fixed val shard, exact state restore incl.
+  combined manifest_hash/chunk_hashes), tokenizer `--config/--text-field/
+  --sample-size-mb/--info-out`, and `scripts/eval_zero_shot.py` (self-contained
+  log-likelihood acc/acc_norm for ARC-Easy/HellaSwag/PIQA/SciQ, HF datasets,
+  T4 fp16 autocast, JSON per run).
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
@@ -115,7 +126,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 234 tests.
+- Test: `make test` (`uv run pytest -q`) — 255 tests.
 - Stage 4 inference bench: `python -m src.bench_infer --matching-json
   results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
   --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
@@ -124,11 +135,27 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   --infer-json results/infer_bench.json --out-md results/summary.md
   --out-tex results/summary.tex --out-dir results/figures`.
 - CPU tiny suite: `python scripts/stage4_cpu_suite.py` (writes results/stage4_cpu).
-- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb).
+- Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb);
+  supports `--lr/--lr-min-frac/--warmup-steps/--sync-keep-last/--sync-max-gb`
+  pass-through, `--sweep-presets/--sweep-seeds`, `--run-order`, and prints per-run
+  + total Drive bytes at the end.
+- Cleanup completed Drive run: `python scripts/cleanup_run.py --drive-run-dir DIR
+  [--dry-run]` (refuses unless `summary.json` status == complete; deletes only
+  `step_*.pt`, keeps `best.pt`, summary, metrics, latest.json).
 - Train: `make train` or the example above. Compare: `make compare`.
 - Tokenizer (D1): `python scripts/train_tokenizer.py --out artifacts/tokenizer.json`
   (HF byte-level BPE, total vocab 8192 incl EOS `<|endoftext|>` at id 8191,
-  default 300 MB FineWeb-Edu sample-10BT; prints sha256).
+  default 300 MB FineWeb-Edu; pass `--config sample-100BT --text-field text
+  --sample-size-mb 300 --info-out FILE` for the Stage 6 hash record).
+- Stage 6 eval: `python scripts/eval_zero_shot.py --run-dir RUN --tokenizer-path
+  artifacts/tokenizer.json --tasks arc_easy,hellaswag,piqa,sciq --device cuda
+  --precision fp16 --batch-size 16 --out results/zero_shot_RUN.json`.
+- Stage 6 chunked prep: `python -m src.prepare_data --dataset
+  HuggingFaceFW/fineweb-edu --config sample-100BT --text-field text --out-dir
+  DIR --skip-docs N --max-tokens 1300000000 --val-from FIRST_CHUNK_DIR
+  --shard-range A:B`; train with `--data-manifests a/manifest.json,b/manifest.json`.
+- Stage 6 matching latex: `python -m src.match_configs --out-tex
+  results/matching.tex`.
 - Tokenizer bench: `python -m src.bench_tokenizer --tokenizer-path tokens.json`.
 - Prepare data: `python -m src.prepare_data --out-dir ... --tokenizer-path ...`
   (`--max-tokens`, `--val-tokens`, `--shard-tokens`, `--resume` default on,

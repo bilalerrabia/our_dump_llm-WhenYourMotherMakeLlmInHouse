@@ -462,6 +462,325 @@ class ShardedBatchLoader:
         self.epoch_perm = self._perm_for_epoch(epoch)
 
 
+class ChunkedBatchLoader:
+    """Deterministic loader over an ordered list of prepared chunk manifests.
+
+    Windows are concatenated in chunk order (global indices map to chunk 0's
+    windows first, then chunk 1, ...), permuted deterministically per epoch
+    without replacement, and state restore is exact at optimizer-step
+    boundaries. Chunk manifests must agree on tokenizer/vocab/dtype/dataset and
+    on the single fixed doc-hash validation shard; document offsets must be
+    contiguous in the listed order.
+    """
+
+    COMPAT_FIELDS = (
+        "dtype",
+        "vocab_size",
+        "eos_token_id",
+        "tokenizer_hash",
+        "dataset",
+        "dataset_config",
+        "split",
+        "text_field",
+        "val_hash_rate",
+    )
+
+    def __init__(
+        self,
+        manifests: list,
+        context_length: int,
+        micro_batch: int,
+        grad_accum: int,
+        seed: int,
+        *,
+        verify: bool = True,
+    ) -> None:
+        if not manifests:
+            raise ValueError("chunk list must be non-empty")
+        if context_length < 1:
+            raise ValueError("context_length must be >= 1")
+        if micro_batch < 1 or grad_accum < 1:
+            raise ValueError("micro_batch and grad_accum must be >= 1")
+        loaded: list[ShardManifest] = []
+        for item in manifests:
+            if isinstance(item, ShardManifest):
+                if verify:
+                    verify_manifest_files(item.data, item.base_dir)
+                loaded.append(item)
+            else:
+                loaded.append(ShardManifest.from_file(str(item), verify=verify))
+        self.manifests = loaded
+        first = loaded[0]
+        for index, manifest in enumerate(loaded[1:], 1):
+            for field in self.COMPAT_FIELDS:
+                if manifest.data.get(field) != first.data.get(field):
+                    raise ValueError(
+                        f"chunk {index} {field} {manifest.data.get(field)!r} != "
+                        f"chunk 0 {first.data.get(field)!r}"
+                    )
+        first_val = first.data.get("val_shard")
+        if first_val is None:
+            raise ValueError("chunk 0 has no validation shard; chunks need one fixed val shard")
+        for index, manifest in enumerate(loaded[1:], 1):
+            val = manifest.data.get("val_shard")
+            if val is None:
+                raise ValueError(f"chunk {index} has no validation shard")
+            if val.get("tokens") != first_val.get("tokens") or val.get(
+                "sha256"
+            ) != first_val.get("sha256"):
+                raise ValueError(
+                    f"chunk {index} validation shard differs from chunk 0; "
+                    "validation shard must be fixed for all chunks/runs"
+                )
+        # Validate document offsets are ordered and contiguous when recorded.
+        if all("document_offset" in m.data for m in loaded):
+            previous_end = None
+            for index, manifest in enumerate(loaded):
+                start = int(manifest.data["document_offset"])
+                end = int(manifest.data["resume_state"]["docs_seen"])
+                if end < start:
+                    raise ValueError(
+                        f"chunk {index} docs_seen {end} < document_offset {start}"
+                    )
+                if previous_end is not None and start != previous_end:
+                    raise ValueError(
+                        f"chunk {index} document_offset {start} is not contiguous "
+                        f"with previous chunk end {previous_end}"
+                    )
+                previous_end = end
+
+        self.context_length = int(context_length)
+        self.micro_batch = int(micro_batch)
+        self.grad_accum = int(grad_accum)
+        self.seed = int(seed)
+        self.windows_per_step = self.micro_batch * self.grad_accum
+
+        self.chunks = []
+        global_active: list[tuple[int, int, int]] = []
+        global_offsets = [0]
+        running = 0
+        for chunk_index, manifest in enumerate(loaded):
+            train_shards = MMapShards(manifest, "train", verify=False)
+            counts = train_shards.window_counts(self.context_length)
+            active, offsets = ShardedBatchLoader._build_index(counts)
+            self.chunks.append(
+                {
+                    "manifest": manifest,
+                    "train_shards": train_shards,
+                    "window_counts": counts,
+                    "active": active,
+                    "offsets": offsets,
+                }
+            )
+            for shard_index, count in active:
+                global_active.append((chunk_index, shard_index, count))
+                running += count
+                global_offsets.append(running)
+        self.total_windows = running
+        if self.total_windows < 1:
+            raise ValueError("chunk train shards are too small for one context window")
+        self._active = global_active
+        self._offsets = global_offsets
+
+        self.val_shards = MMapShards(first, "val", verify=False)
+        self.val_window_counts = self.val_shards.window_counts(self.context_length)
+        self._val_active, self._val_offsets = ShardedBatchLoader._build_index(
+            self.val_window_counts
+        )
+        self.val_total_windows = sum(self.val_window_counts)
+
+        self.epoch = 0
+        self.epoch_perm = self._perm_for_epoch(0)
+        self.epoch_offset = 0
+        self.windows_consumed = 0
+        self.cursor_steps = 0
+        self.val_cursor = 0
+
+    @property
+    def manifest_hash(self) -> str:
+        payload = {
+            "chunks": [manifest.manifest_hash for manifest in self.manifests]
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(encoded).hexdigest()
+
+    @property
+    def chunk_hashes(self) -> list[str]:
+        return [manifest.manifest_hash for manifest in self.manifests]
+
+    def _perm_for_epoch(self, epoch: int) -> np.ndarray:
+        generator = np.random.Generator(np.random.PCG64(self.seed + int(epoch)))
+        return generator.permutation(self.total_windows)
+
+    @staticmethod
+    def _locate(offsets: list[int], global_index: int):
+        if global_index < 0 or global_index >= offsets[-1]:
+            raise IndexError(f"window index {global_index} out of range")
+        active_index = bisect.bisect_right(offsets, global_index) - 1
+        local_index = global_index - offsets[active_index]
+        return active_index, local_index
+
+    def _train_window(self, global_index: int):
+        active_index, local_index = self._locate(self._offsets, global_index)
+        chunk_index, shard_index, _ = self._active[active_index]
+        return self.chunks[chunk_index]["train_shards"].get_window(
+            shard_index, local_index, self.context_length
+        )
+
+    def _val_window(self, global_index: int):
+        if self.val_total_windows < 1:
+            raise ValueError("manifest has no validation windows")
+        active_index, local_index = self._locate(self._val_offsets, global_index)
+        shard_index, _ = self._val_active[active_index]
+        return self.val_shards.get_window(
+            shard_index, local_index, self.context_length
+        )
+
+    def _batch_from_indices(self, indices, *, split: str):
+        xs = []
+        ys = []
+        window_fn = self._train_window if split == "train" else self._val_window
+        for global_index in indices:
+            x, y = window_fn(global_index)
+            xs.append(np.asarray(x))
+            ys.append(np.asarray(y))
+        x_arr = np.stack(xs).astype(np.int64)
+        y_arr = np.stack(ys).astype(np.int64)
+        return torch.from_numpy(x_arr), torch.from_numpy(y_arr)
+
+    def _draw_train_indices(self, count: int) -> list[int]:
+        indices: list[int] = []
+        for _ in range(count):
+            if self.epoch_offset >= self.total_windows:
+                self.epoch += 1
+                self.epoch_perm = self._perm_for_epoch(self.epoch)
+                self.epoch_offset = 0
+            indices.append(int(self.epoch_perm[self.epoch_offset]))
+            self.epoch_offset += 1
+            self.windows_consumed += 1
+        return indices
+
+    def next_optimizer_step(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        micro_batches = []
+        for _ in range(self.grad_accum):
+            indices = self._draw_train_indices(self.micro_batch)
+            micro_batches.append(self._batch_from_indices(indices, split="train"))
+        self.cursor_steps += 1
+        if self.cursor_steps != self.windows_consumed // self.windows_per_step:
+            raise RuntimeError("internal cursor accounting mismatch")
+        return micro_batches
+
+    def reset_val(self) -> None:
+        self.val_cursor = 0
+
+    def next_val_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.val_total_windows < 1:
+            raise ValueError("manifest has no validation windows")
+        indices: list[int] = []
+        for _ in range(self.micro_batch):
+            if self.val_cursor >= self.val_total_windows:
+                self.val_cursor = 0
+            indices.append(self.val_cursor)
+            self.val_cursor += 1
+        return self._batch_from_indices(indices, split="val")
+
+    def set_micro_batch(self, micro_batch: int, grad_accum: int) -> None:
+        micro_batch = int(micro_batch)
+        grad_accum = int(grad_accum)
+        if micro_batch < 1 or grad_accum < 1:
+            raise ValueError("micro_batch and grad_accum must be >= 1")
+        if micro_batch * grad_accum != self.windows_per_step:
+            raise ValueError(
+                "micro_batch * grad_accum must stay unchanged "
+                f"({micro_batch}*{grad_accum} != {self.windows_per_step})"
+            )
+        self.micro_batch = micro_batch
+        self.grad_accum = grad_accum
+
+    def state_dict(self) -> dict:
+        epoch, offset = divmod(self.windows_consumed, self.total_windows)
+        return {
+            "epoch": epoch,
+            "epoch_offset": offset,
+            "cursor_steps": self.cursor_steps,
+            "windows_consumed": self.windows_consumed,
+            "data_seed": self.seed,
+            "manifest_hash": self.manifest_hash,
+            "chunk_hashes": self.chunk_hashes,
+            "context_length": self.context_length,
+            "micro_batch": self.micro_batch,
+            "grad_accum": self.grad_accum,
+            "total_windows": self.total_windows,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if not isinstance(state, dict):
+            raise ValueError("loader state must be a dict")
+        expected_hash = self.manifest_hash
+        if state.get("manifest_hash") != expected_hash:
+            raise ValueError(
+                "manifest hash mismatch: state was saved for different chunks "
+                f"({state.get('manifest_hash')!r} != {expected_hash!r})"
+            )
+        if "chunk_hashes" in state and list(state["chunk_hashes"]) != self.chunk_hashes:
+            raise ValueError("chunk_hashes mismatch: chunk order/content changed")
+        if "data_seed" in state and int(state["data_seed"]) != self.seed:
+            raise ValueError(
+                f"data seed mismatch: state={state['data_seed']} loader={self.seed}"
+            )
+        if "context_length" in state and int(state["context_length"]) != self.context_length:
+            raise ValueError(
+                "context_length mismatch: "
+                f"state={state['context_length']} loader={self.context_length}"
+            )
+        if "micro_batch" in state and int(state["micro_batch"]) != self.micro_batch:
+            raise ValueError(
+                f"micro_batch mismatch: state={state['micro_batch']} loader={self.micro_batch}"
+            )
+        if "grad_accum" in state and int(state["grad_accum"]) != self.grad_accum:
+            raise ValueError(
+                f"grad_accum mismatch: state={state['grad_accum']} loader={self.grad_accum}"
+            )
+        if "total_windows" in state and int(state["total_windows"]) != self.total_windows:
+            raise ValueError(
+                "total_windows mismatch: "
+                f"state={state['total_windows']} loader={self.total_windows}"
+            )
+        if "cursor_steps" not in state:
+            raise ValueError("loader state missing cursor_steps")
+        cursor_steps = int(state["cursor_steps"])
+        if cursor_steps < 0:
+            raise ValueError("cursor_steps must be >= 0")
+        if "windows_consumed" in state:
+            windows_consumed = int(state["windows_consumed"])
+        else:
+            windows_consumed = cursor_steps * self.windows_per_step
+        if windows_consumed < 0:
+            raise ValueError("windows_consumed must be >= 0")
+        if windows_consumed % self.windows_per_step != 0:
+            raise ValueError(
+                "state is not at an optimizer-step boundary: windows_consumed "
+                f"{windows_consumed} is not divisible by "
+                f"micro_batch*grad_accum={self.windows_per_step}"
+            )
+        if windows_consumed != cursor_steps * self.windows_per_step:
+            raise ValueError(
+                "state cursor_steps and windows_consumed are inconsistent"
+            )
+        epoch, offset = divmod(windows_consumed, self.total_windows)
+        if "epoch" in state and int(state["epoch"]) != epoch:
+            raise ValueError(
+                f"state epoch {state['epoch']} inconsistent with epoch {epoch}"
+            )
+        self.cursor_steps = cursor_steps
+        self.windows_consumed = windows_consumed
+        self.epoch = epoch
+        self.epoch_offset = offset
+        self.epoch_perm = self._perm_for_epoch(epoch)
+
+
 def copy_shards_local(manifest, src_dir: str, dst_dir: str) -> dict:
     """Copy every shard plus manifest from ``src_dir`` to ``dst_dir``.
 

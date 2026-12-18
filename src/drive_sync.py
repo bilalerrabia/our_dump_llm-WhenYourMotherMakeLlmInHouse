@@ -49,6 +49,20 @@ def _fsync_dir(path: str) -> None:
         pass
 
 
+def directory_bytes(path: str) -> int:
+    """Recursive sum of file sizes under ``path`` (0 if missing/not a dir)."""
+    if not path or not os.path.isdir(path):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return int(total)
+
+
 def sha256_file(path: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
