@@ -1,19 +1,15 @@
-Bug found on Colab T4 (t4_smoke, resume cycle):
-  src/train.py:108 _restore_rng -> torch.set_rng_state(state["torch"])
-  TypeError: RNG state must be a torch.ByteTensor
-Cause: the checkpoint is loaded with map_location=device, so the saved RNG
-tensors come back as CUDA tensors.
-Fix:
-- In _restore_rng: torch.set_rng_state(torch.as_tensor(state["torch"], dtype=torch.uint8).cpu());
-  for CUDA use torch.cuda.set_rng_state(<same conversion>, device) per device.
-  Convert numpy/python RNG state defensively as well.
-- Also audit every other resume path for the same device issue: optimizer
-  state, GradScaler state, scheduler, loader state, saved with the
-  checkpoint but loaded on a different device.
-- Add a test that simulates this: save a checkpoint, load it with
-  map_location pointing at a non-CPU-like path (e.g. monkeypatch the loader
-  so that RNG state arrives as a tensor of dtype/device that the old code
-  rejects; use a CUDA tensor if available, skipped otherwise) and a test that
-  an uninterrupted run and a resumed run produce identical losses.
-- Do not touch the model forward. Golden tests must stay unchanged.
-- Report STAGE7A_REPORT.md.
+Stage 7B (usability, no changes to the model forward; golden tests unchanged):
+1. Progress: in train, the tqdm bar must show ETA, tokens_seen/total and
+   tokens/s; also print one plain log line (no \r) every N steps (default 25)
+   with step, loss, lr, tok/s, ETA, so a log file is readable. Flush output.
+2. Add colab/launch.py: a single entry point that (a) finds the latest
+   checkpoint for a run in the Drive sync dir, (b) resumes it or starts fresh,
+   (c) runs in the foreground with unbuffered output, (d) writes a log to
+   Drive. Re-running the same command must always continue.
+3. Add `python -m src.status --run-dir ...` output: percent done, tokens
+   seen, ETA, last checkpoint time, last val loss.
+4. Checkpoint cadence: default --save-every-min 20, keep the last 2, and
+   sync each one to Drive immediately after saving.
+5. Colab notebook: update colab/run.ipynb with the setup cell (idempotent)
+   and a monitor cell as above.
+Tests for the new CLI pieces. Report STAGE7B_REPORT.md.

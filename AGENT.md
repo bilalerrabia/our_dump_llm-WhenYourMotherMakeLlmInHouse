@@ -118,13 +118,26 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `tests/test_stage7a.py` (hostile dtype/container restore, CUDA-mapped
   checkpoint skipped on CPU, per-device CUDA calls, resumed vs uninterrupted
   identical losses/weights).
+- Stage 7B usability: `src/train.py` tqdm postfix adds `tokens=seen/total`,
+  `tok/s`, `ETA` and a flushed plain `[train] step ... | loss ... | lr ... |
+  tok/s ... | ETA ... | tokens ...` line every `--log-every` (default 25) and
+  on the final step; `colab/launch.py` single-run entry point finds the latest
+  checkpoint in the Drive sync dir, always runs `python -u -m src.train
+  --resume auto` in the foreground, echoes unbuffered output and appends it to
+  `<sync-dir>/train.log` (re-running the same command continues); `src.status`
+  adds percent done, tokens seen/total and last-checkpoint UTC time; CLI cadence
+  defaults `--save-every-min 20`, `--keep-last 2` (sweep/lr_pilot match), each
+  checkpoint synced to Drive immediately after save; `colab/run.ipynb` updated
+  with idempotent setup cell, optional launch cell and status monitor cell.
+  Tests: `tests/test_stage7b.py`.
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
   append-only JSONL + summary, expert stats and SDPA backend logging. CLI
   defaults: ctx512, micro8, global batch 131072, lr3e-4 cosine to 10%,
   warmup auto 2.5%, wd0.1, betas(0.9,0.95), clip1.0, precision fp16 (CPU pass
-  `--precision fp32`).
+  `--precision fp32`); `--log-every 25`, `--save-every-min 20`,
+  `--keep-last 2`.
 - `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
 
 ## Classic pipeline (unchanged)
@@ -136,7 +149,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 260 tests (259 passed, 1 CUDA-only skipped on CPU).
+- Test: `make test` (`uv run pytest -q`) — 268 tests (267 passed, 1 CUDA-only skipped on CPU).
 - Stage 4 inference bench: `python -m src.bench_infer --matching-json
   results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
   --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
@@ -145,6 +158,9 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   --infer-json results/infer_bench.json --out-md results/summary.md
   --out-tex results/summary.tex --out-dir results/figures`.
 - CPU tiny suite: `python scripts/stage4_cpu_suite.py` (writes results/stage4_cpu).
+- Colab single-run launcher: `python colab/launch.py --run-name NAME
+  --data-manifest MANIFEST [train flags]` (finds latest Drive-sync checkpoint,
+  `--resume auto`, foreground unbuffered, appends `<sync-dir>/train.log`).
 - Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb);
   supports `--lr/--lr-min-frac/--warmup-steps/--sync-keep-last/--sync-max-gb`
   pass-through, `--sweep-presets/--sweep-seeds`, `--run-order`, and prints per-run
