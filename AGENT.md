@@ -108,6 +108,16 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   --sample-size-mb/--info-out`, and `scripts/eval_zero_shot.py` (self-contained
   log-likelihood acc/acc_norm for ARC-Easy/HellaSwag/PIQA/SciQ, HF datasets,
   T4 fp16 autocast, JSON per run).
+- Stage 7A resume fix: `src/train.py` `_restore_rng` converts torch RNG byte
+  states (incl. `map_location=device` CUDA tensors) back to CPU uint8 via
+  `_cpu_byte_tensor`, restores CUDA RNG per device with
+  `torch.cuda.set_rng_state`, defensively normalizes numpy/python RNG state;
+  legacy `generator_state` uses the same CPU ByteTensor conversion. Audit:
+  `Optimizer.load_state_dict` casts state tensors to param device/dtype;
+  scheduler/GradScaler/loader state dicts hold only primitives. Tests:
+  `tests/test_stage7a.py` (hostile dtype/container restore, CUDA-mapped
+  checkpoint skipped on CPU, per-device CUDA calls, resumed vs uninterrupted
+  identical losses/weights).
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
@@ -126,7 +136,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 255 tests.
+- Test: `make test` (`uv run pytest -q`) — 260 tests (259 passed, 1 CUDA-only skipped on CPU).
 - Stage 4 inference bench: `python -m src.bench_infer --matching-json
   results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
   --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
