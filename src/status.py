@@ -101,8 +101,20 @@ def last_checkpoint_info(run_dir: str) -> dict:
         if os.path.isfile(best):
             path = best
     if path is None:
-        return {"path": None, "age_s": None, "step": None}
-    age = max(0.0, time.time() - os.path.getmtime(path))
+        return {
+            "path": None,
+            "age_s": None,
+            "step": None,
+            "mtime": None,
+            "time": None,
+        }
+    mtime = os.path.getmtime(path)
+    age = max(0.0, time.time() - mtime)
+    from datetime import datetime, timezone
+
+    time_text = datetime.fromtimestamp(mtime, timezone.utc).isoformat(
+        timespec="seconds"
+    )
     step = None
     base = os.path.basename(path)
     if base.startswith("step_") and base.endswith(".pt"):
@@ -110,7 +122,13 @@ def last_checkpoint_info(run_dir: str) -> dict:
             step = int(base[5:-3])
         except ValueError:
             step = None
-    return {"path": path, "age_s": age, "step": step}
+    return {
+        "path": path,
+        "age_s": age,
+        "step": step,
+        "mtime": mtime,
+        "time": time_text,
+    }
 
 
 def build_status(
@@ -164,6 +182,11 @@ def build_status(
     if total_tokens is None:
         total_tokens = planned
     remaining = max(0, int(total_tokens) - tokens_seen) if total_tokens else None
+    percent_done = None
+    if total_tokens:
+        percent_done = round(
+            min(100.0, max(0.0, 100.0 * tokens_seen / float(total_tokens))), 2
+        )
     rolling = rolling_tokens_per_s(records, rolling_window)
     eta_s = compute_eta(remaining, rolling) if remaining is not None else None
     val_losses = [r.get("val_loss") for r in evals if r.get("val_loss") is not None]
@@ -191,6 +214,7 @@ def build_status(
         "tokens_seen": tokens_seen,
         "total_tokens": int(total_tokens) if total_tokens else None,
         "remaining_tokens": remaining,
+        "percent_done": percent_done,
         "rolling_tokens_per_s": rolling,
         "eta_s": eta_s,
         "best_val_loss": best_val,
@@ -220,14 +244,26 @@ def _fmt_duration(seconds: float | None) -> str:
 
 
 def format_status(info: dict) -> str:
+    percent = info.get("percent_done")
+    percent_text = "--" if percent is None else f"{percent:.2f}%"
+    total_tokens = info.get("total_tokens")
+    tokens_text = f"{info['tokens_seen']:,}"
+    if total_tokens:
+        tokens_text += f" / {int(total_tokens):,}"
+    checkpoint = info["last_checkpoint"]
+    checkpoint_time = checkpoint.get("time") or "--"
     lines = [
         f"run: {info['run_dir']}",
-        f"status: {info['status']} | step: {info['step']} | tokens_seen: {info['tokens_seen']:,}",
-        f"best val loss: {info['best_val_loss']} | last val loss: {info['last_val_loss']}",
+        f"status: {info['status']} | step: {info['step']} | "
+        f"percent done: {percent_text}",
+        f"tokens seen: {tokens_text}",
+        f"best val loss: {info['best_val_loss']} | "
+        f"last val loss: {info['last_val_loss']}",
         f"rolling tokens/s (eval excluded): {info['rolling_tokens_per_s']}",
-        f"ETA: {_fmt_duration(info['eta_s'])} (remaining {info['remaining_tokens']} tokens)",
-        f"last checkpoint: {info['last_checkpoint']['path']} "
-        f"(age {info['last_checkpoint']['age_s']}s)",
+        f"ETA: {_fmt_duration(info['eta_s'])} "
+        f"(remaining {info['remaining_tokens']} tokens)",
+        f"last checkpoint time: {checkpoint_time} | path: {checkpoint['path']} "
+        f"(step {checkpoint['step']}, age {checkpoint['age_s']}s)",
         f"peak GPU memory allocated/reserved: "
         f"{info['peak_memory_allocated_bytes']} / {info['peak_memory_reserved_bytes']}",
         f"next eval step: {info['next_eval_step']} (eval_every={info['eval_every']})",

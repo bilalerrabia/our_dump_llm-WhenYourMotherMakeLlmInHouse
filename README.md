@@ -169,7 +169,14 @@ python -m src.train --data-manifest /content/data/manifest.json \
   --context-length 512 --micro-batch 8 --grad-accum 32 \
   --total-tokens 1300000000 --precision fp16 --device cuda \
   --run-dir /content/drive/MyDrive/our_llm/runs/gqa_moe_s123 \
-  --resume auto --save-every-min 15
+  --resume auto --save-every-min 20
+
+# single-run Colab launcher: resumes from Drive, foreground, logs to Drive
+python colab/launch.py --run-name gqa_moe_s123 \
+  --data-manifest /content/data/manifest.json --attn gqa --n-kv-heads 2 \
+  --n-experts 4 --top-k 2 --expert-inner-dim 712 --context-length 512 \
+  --micro-batch 8 --grad-accum 32 --total-tokens 1300000000 \
+  --precision fp16 --device cuda
 
 # status/ETA from JSONL + checkpoint; time-budget benchmark; LR pilot
 python -m src.status --run-dir /content/drive/MyDrive/our_llm/runs/gqa_moe_s123

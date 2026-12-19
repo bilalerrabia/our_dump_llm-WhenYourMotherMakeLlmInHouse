@@ -54,6 +54,16 @@ def _now() -> str:
     return datetime.now(_UTC).isoformat(timespec="seconds")
 
 
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None:
+        return "--:--:--"
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 def get_git_commit() -> str | None:
     try:
         out = subprocess.check_output(
@@ -523,7 +533,7 @@ def train_model(
     eval_batches: int = 10,
     seed: int = 123,
     device: torch.device | str = "cpu",
-    log_every: int = 20,
+    log_every: int = 25,
     show_progress: bool = True,
     checkpoint_path: str | None = None,
     beta2: float = 0.95,
@@ -929,6 +939,11 @@ def train_model(
             "attn_backends": _attn_backends(model),
         }
 
+    progress_total_tokens = int(
+        total_steps_scheduled * micro_batch * grad_accum * cfg.context_length
+    )
+    session_tokens = 0
+    session_train_time = 0.0
     progress = tqdm(
         range(start_step, steps),
         desc=f"train {cfg.attn_impl}/{cfg.pos_encoding}",
@@ -1062,6 +1077,16 @@ def train_model(
         lr_now = float(scheduler.get_last_lr()[0])
 
         metrics_state.add_train(step_time, step_tokens, 1)
+        session_tokens += step_tokens
+        session_train_time += step_time
+        session_tok_s = session_tokens / max(session_train_time, 1e-9)
+        remaining_tokens = max(0, progress_total_tokens - tokens_seen)
+        eta_s = (
+            remaining_tokens / session_tok_s
+            if remaining_tokens > 0 and session_tok_s > 0
+            else 0.0
+        )
+        eta_text = _format_eta(eta_s)
         interval_steps += 1
         interval_tokens += step_tokens
         interval_train_time += step_time
@@ -1074,10 +1099,15 @@ def train_model(
         step_losses.append(ce_mean)
 
         progress.set_postfix(
-            ce=f"{ce_mean:.4f}",
-            aux="..." if aux_mean is None else f"{aux_mean:.4f}",
-            lr=f"{lr_now:.2e}",
-            gn="nan" if not grad_norm_is_finite else f"{grad_norm:.2f}",
+            {
+                "ce": f"{ce_mean:.4f}",
+                "aux": "..." if aux_mean is None else f"{aux_mean:.4f}",
+                "lr": f"{lr_now:.2e}",
+                "gn": "nan" if not grad_norm_is_finite else f"{grad_norm:.2f}",
+                "tokens": f"{tokens_seen}/{progress_total_tokens}",
+                "tok/s": f"{session_tok_s:.1f}",
+                "ETA": eta_text,
+            },
             refresh=False,
         )
         grad_norm_log = grad_norm if grad_norm_is_finite else None
@@ -1108,6 +1138,16 @@ def train_model(
                     ),
                     "timestamp": _now(),
                 }
+            )
+        if log_every > 0 and (
+            (step + 1) % log_every == 0 or step + 1 == steps
+        ):
+            print(
+                f"[train] step {step + 1}/{total_steps_scheduled} | "
+                f"loss {ce_mean:.4f} | lr {lr_now:.2e} | "
+                f"tok/s {session_tok_s:.1f} | ETA {eta_text} | "
+                f"tokens {tokens_seen}/{progress_total_tokens}",
+                flush=True,
             )
 
         completed_steps = step + 1
@@ -1371,7 +1411,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-every-tokens", type=int, default=0)
     parser.add_argument("--eval-batches", type=int, default=64)
     parser.add_argument("--eval-tokens", type=int, default=0)
-    parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument("--log-every", type=int, default=25)
 
     # Sharded data loader.
     parser.add_argument("--data-manifest", default=None)
@@ -1386,8 +1426,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Checkpointing / resume / logging.
     parser.add_argument("--run-dir", default="results/runs/default")
     parser.add_argument("--resume", default="auto")
-    parser.add_argument("--save-every-min", type=float, default=15.0)
-    parser.add_argument("--keep-last", type=int, default=3)
+    parser.add_argument("--save-every-min", type=float, default=20.0)
+    parser.add_argument("--keep-last", type=int, default=2)
     parser.add_argument("--keep-best", type=int, default=1)
     parser.add_argument("--ckpt-dir", default=None)
     parser.add_argument(
