@@ -101,17 +101,85 @@ def _rng_state(device: torch.device) -> dict:
     return state
 
 
+def _scalar_to_python(value):
+    if torch.is_tensor(value):
+        return value.detach().cpu().item()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _cpu_byte_tensor(value) -> torch.Tensor:
+    """Return a CPU uint8 tensor suitable for torch RNG state setters.
+
+    ``load_checkpoint(..., map_location=device)`` maps saved CPU RNG byte
+    tensors onto the training device, and a checkpoint may also carry an
+    unexpected dtype. ``torch.set_rng_state`` and
+    ``torch.Generator.set_state`` require a CPU ByteTensor, so normalize both
+    device and dtype here.
+    """
+    if torch.is_tensor(value):
+        tensor = value.detach()
+    else:
+        tensor = torch.as_tensor(value)
+    return tensor.to(device="cpu", dtype=torch.uint8).contiguous()
+
+
+def _normalize_numpy_rng_state(state):
+    """Accept tuple/list state and tensor/array keys from any device/dtype."""
+    if not isinstance(state, (tuple, list)) or len(state) != 5:
+        return state
+    name, keys, pos, has_gauss, cached_gaussian = state
+    if torch.is_tensor(keys):
+        keys = keys.detach().cpu().numpy()
+    keys = np.asarray(keys).astype(np.uint32, copy=True)
+    return (
+        str(_scalar_to_python(name)),
+        keys,
+        int(_scalar_to_python(pos)),
+        int(_scalar_to_python(has_gauss)),
+        float(_scalar_to_python(cached_gaussian)),
+    )
+
+
+def _normalize_python_rng_state(state):
+    """Restore nested tuples and convert tensor/numpy scalars defensively."""
+    if torch.is_tensor(state):
+        tensor = state.detach().cpu()
+        if tensor.ndim == 0:
+            return tensor.item()
+        return _normalize_python_rng_state(tensor.tolist())
+    if isinstance(state, np.generic):
+        return state.item()
+    if isinstance(state, (tuple, list)):
+        return tuple(_normalize_python_rng_state(item) for item in state)
+    return state
+
+
 def _restore_rng(state: dict, device: torch.device) -> None:
     if not state:
         return
-    if "torch" in state:
-        torch.set_rng_state(state["torch"])
-    if "numpy" in state:
-        np.random.set_state(state["numpy"])
-    if "python" in state:
-        random.setstate(state["python"])
-    if torch.cuda.is_available() and state.get("cuda") is not None:
-        torch.cuda.set_rng_state_all(state["cuda"])
+    if state.get("torch") is not None:
+        torch.set_rng_state(_cpu_byte_tensor(state["torch"]))
+    if state.get("numpy") is not None:
+        np.random.set_state(_normalize_numpy_rng_state(state["numpy"]))
+    if state.get("python") is not None:
+        random.setstate(_normalize_python_rng_state(state["python"]))
+    cuda_states = state.get("cuda")
+    if torch.cuda.is_available() and cuda_states is not None:
+        if torch.is_tensor(cuda_states) or not isinstance(
+            cuda_states, (list, tuple)
+        ):
+            cuda_states = [cuda_states]
+        device_count = torch.cuda.device_count()
+        for index, cuda_state in enumerate(cuda_states):
+            if index >= device_count:
+                break
+            if cuda_state is None:
+                continue
+            torch.cuda.set_rng_state(
+                _cpu_byte_tensor(cuda_state), torch.device("cuda", index)
+            )
 
 
 def _autocast_ctx(device: torch.device, precision: str):
@@ -675,7 +743,7 @@ def train_model(
                     grad_accum = data_loader.grad_accum
                 data_loader.load_state_dict(data_state)
             if data_loader is None and state.get("generator_state") is not None:
-                generator.set_state(state["generator_state"])
+                generator.set_state(_cpu_byte_tensor(state["generator_state"]))
             start_step = int(state["step"])
             if start_step > steps:
                 raise ValueError(

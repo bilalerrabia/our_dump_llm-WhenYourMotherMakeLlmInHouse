@@ -1,32 +1,19 @@
-Tasks (no GPU runs, CPU tests only; keep golden logits tests unchanged):
-
-1. src/match_configs.py: add `--out-tex PATH` that writes a LaTeX
-   booktabs table (default results/matching.tex) with columns: attention,
-   n_kv/rank, d_r, inner dim, total params, active params, KV cache
-   elements/token/layer. Include a header comment with the vocab size used.
-
-2. Data adapter for FineWeb-Edu sample-100BT:
-   - prepare_data.py: accept --dataset HuggingFaceFW/fineweb-edu
-     --config sample-100BT --text-field text, streaming, with exact resume.
-   - New flag --max-tokens (stop at N tokens, write manifest) and
-     --skip-docs / shard-range so we can prepare the corpus in chunks
-     without re-reading earlier documents.
-   - Chunked preparation: each chunk is <= ~1.3B tokens (≈2.6 GB), so Drive
-     never holds more than the active chunk(s). The manifest must record
-     dataset, config, document offset, and the tokenizer hash.
-   - Loader: support reading a list of chunks in order without replacement,
-     with exact state restore.
-   - Validation shard is doc-hash-disjoint and fixed for ALL runs.
-   - Tokenizer: train on a fresh sample from this dataset (flag for sample
-     size), vocab stays 8192 including EOS; record tokenizer hash.
-2b. Add tests for resume, chunk boundaries, and manifest consistency.
-
-3. Add scripts/eval_zero_shot.py: zero-shot evaluation (ARC-Easy,
-   HellaSwag, PIQA, SciQ) for our checkpoints using log-likelihood
-   scoring (acc and acc_norm), runnable on T4 fp16. Prefer a small
-   self-contained implementation using HF `datasets`; no lm-eval
-   dependency unless it works with our custom model via a thin wrapper.
-   Output JSON per run.
-
-Report: STAGE6_REPORT.md with test counts, new flags and
-anything that could not be verified without GPU/network.
+Bug found on Colab T4 (t4_smoke, resume cycle):
+  src/train.py:108 _restore_rng -> torch.set_rng_state(state["torch"])
+  TypeError: RNG state must be a torch.ByteTensor
+Cause: the checkpoint is loaded with map_location=device, so the saved RNG
+tensors come back as CUDA tensors.
+Fix:
+- In _restore_rng: torch.set_rng_state(torch.as_tensor(state["torch"], dtype=torch.uint8).cpu());
+  for CUDA use torch.cuda.set_rng_state(<same conversion>, device) per device.
+  Convert numpy/python RNG state defensively as well.
+- Also audit every other resume path for the same device issue: optimizer
+  state, GradScaler state, scheduler, loader state, saved with the
+  checkpoint but loaded on a different device.
+- Add a test that simulates this: save a checkpoint, load it with
+  map_location pointing at a non-CPU-like path (e.g. monkeypatch the loader
+  so that RNG state arrives as a tensor of dtype/device that the old code
+  rejects; use a CUDA tensor if available, skipped otherwise) and a test that
+  an uninterrupted run and a resumed run produce identical losses.
+- Do not touch the model forward. Golden tests must stay unchanged.
+- Report STAGE7A_REPORT.md.
