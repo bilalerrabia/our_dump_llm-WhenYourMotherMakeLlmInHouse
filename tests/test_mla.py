@@ -288,3 +288,7 @@ def test_cli_strict_attention_flags():
         build_config(parse_args(["--attn", "mha", "--n-kv-heads", "2"]), vocab_size=64)
     with pytest.raises(ValueError, match="gqa"):
         build_config(parse_args(["--attn", "gqa", "--n-kv-heads", "12"]), vocab_size=64)
+    with pytest.raises(ValueError, match="n-kv-heads"):
+        build_config(parse_args(["--attn", "gqa"]), vocab_size=64)
+    cfg_gqa = build_config(parse_args(["--attn", "gqa", "--n-kv-heads", "2"]), vocab_size=64)
+    assert cfg_gqa.n_kv_heads == 2

@@ -28,6 +28,7 @@ class GPTConfig:
     pos_encoding: str = "rope"  # "learned" | "rope"
     rope_base: float = 10_000.0
     attn_impl: str = "gqa"  # "mha" | "gqa" | "mla"
+    attn_kernel: str = "sdpa"  # "sdpa" | "manual"
     kv_lora_rank: int | None = None  # MLA latent width
     qk_rope_head_dim: int | None = None  # MLA decoupled rope slice
     mla_kv_norm: bool = False  # optional RMSNorm on the compressed latent
@@ -35,10 +36,17 @@ class GPTConfig:
     top_k: int = 1
     aux_loss_coef: float = 0.01
     expert_inner_dim: int | None = 3120
+    moe_dispatch: str = "sorted"  # "sorted" | "loop"
+    expert_stats: bool = True
+    rope_max_len: int | None = None  # inference length; None -> context_length
 
     def __post_init__(self) -> None:
         if self.attn_impl not in {"mha", "gqa", "mla"}:
             raise ValueError(f"unknown attn_impl: {self.attn_impl!r}")
+        if self.attn_kernel not in {"sdpa", "manual"}:
+            raise ValueError(f"unknown attn_kernel: {self.attn_kernel!r}")
+        if self.moe_dispatch not in {"sorted", "loop"}:
+            raise ValueError(f"unknown moe_dispatch: {self.moe_dispatch!r}")
         if self.emb_dim % self.n_heads != 0:
             raise ValueError("emb_dim must be divisible by n_heads")
 
@@ -103,6 +111,8 @@ class GPTConfig:
             raise ValueError("top_k must be in [1, n_experts]")
         if self.expert_inner_dim is not None and self.expert_inner_dim < 1:
             raise ValueError("expert_inner_dim must be >= 1")
+        if self.rope_max_len is not None and self.rope_max_len < 1:
+            raise ValueError("rope_max_len must be >= 1 when set")
 
     @property
     def head_dim(self) -> int:

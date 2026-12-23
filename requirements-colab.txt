@@ -12,6 +12,7 @@ python-docx>=1.1
 ebooklib>=0.18
 lxml>=5.0
 datasets>=2.18
-tokenizers>=0.19
+# tokenizers 1.x is a pre-release rework without trainers/ByteLevel; stay on 0.x.
+tokenizers>=0.19,<1.0
 matplotlib>=3.8
 pyarrow>=15

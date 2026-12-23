@@ -27,6 +27,8 @@ def test_pyproject_relaxed_for_colab():
     assert project["requires-python"] == ">=3.10"
     torch_spec = [d for d in project["dependencies"] if d.startswith("torch")]
     assert torch_spec == ["torch>=2.4"]
+    tokenizer_spec = [d for d in project["dependencies"] if d.startswith("tokenizers")]
+    assert tokenizer_spec == ["tokenizers>=0.19,<1.0"]
 
 
 def test_requirements_colab_exists_and_avoids_uv():
@@ -46,6 +48,7 @@ def test_requirements_colab_exists_and_avoids_uv():
 def test_python_sources_parse_with_python_310_grammar():
     paths = (
         list((ROOT / "src").rglob("*.py"))
+        + list((ROOT / "scripts").rglob("*.py"))
         + list(ROOT.glob("*.py"))
         + list((ROOT / "tests").rglob("*.py"))
     )

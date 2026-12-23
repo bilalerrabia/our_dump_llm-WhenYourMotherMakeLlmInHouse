@@ -101,6 +101,74 @@ class Tokenizer:
         # Flatten the list of words back into a single list of token ids
         return [token for word in words for token in word]
 
+    # --- faster rank-priority encoder ---------------------------------------
+
+    def _pair_rank_map(self) -> dict[tuple[int, int], tuple[int, int]]:
+        """Map (left_id, right_id) -> (rank, new_id) in merge order."""
+        pair_map: dict[tuple[int, int], tuple[int, int]] = {}
+        for rank, new_id in enumerate(sorted(self.map_replace)):
+            pair_map[self.map_replace[new_id]] = (rank, new_id)
+        return pair_map
+
+    def _merge_word(
+        self,
+        word: list[int],
+        pair_map: dict[tuple[int, int], tuple[int, int]],
+    ) -> list[int]:
+        token_ids = list(word)
+        while len(token_ids) >= 2:
+            best = None
+            best_pair = None
+            for left, right in zip(token_ids, token_ids[1:]):
+                info = pair_map.get((left, right))
+                if info is not None and (best is None or info[0] < best[0]):
+                    best = info
+                    best_pair = (left, right)
+            if best is None:
+                break
+            new_id = best[1]
+            merged: list[int] = []
+            i = 0
+            n = len(token_ids)
+            while i < n:
+                if (
+                    i < n - 1
+                    and token_ids[i] == best_pair[0]
+                    and token_ids[i + 1] == best_pair[1]
+                ):
+                    merged.append(new_id)
+                    i += 2
+                else:
+                    merged.append(token_ids[i])
+                    i += 1
+            token_ids = merged
+        return token_ids
+
+    def encode_batch_fast(self, texts: list[str]) -> list[list[int]]:
+        """Rank-priority BPE encoder with a shared word cache.
+
+        Produces exactly the same ids as ``encode`` (merges are applied in
+        learned rank order) but skips the O(num_merges) full-corpus passes and
+        caches repeated words.
+        """
+        pair_map = self._pair_rank_map()
+        cache: dict[bytes, list[int]] = {}
+        outputs: list[list[int]] = []
+        for text in texts:
+            ids: list[int] = []
+            for word in self.encoder(text):
+                key = bytes(word)
+                toks = cache.get(key)
+                if toks is None:
+                    toks = self._merge_word(word, pair_map)
+                    cache[key] = toks
+                ids.extend(toks)
+            outputs.append(ids)
+        return outputs
+
+    def encode_fast(self, text: str) -> list[int]:
+        return self.encode_batch_fast([text])[0]
+
     def decoder(self, tokens_ids: list[int]) -> str:
         """Decode token ids back to text by expanding the merges."""
         expanded_bytes: list[int] = []

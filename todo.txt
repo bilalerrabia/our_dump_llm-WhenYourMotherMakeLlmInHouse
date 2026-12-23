@@ -1,80 +1,15 @@
-Task: read-only code review. Do NOT modify, create or delete any files in the repo. Produce a factual report
-about this codebase so a research collaborator can write a paper about it. Everything must come from the code
-itself (give file path and line numbers). If something does not exist, write "not implemented". Do not guess.
-
-Context: the paper compares three attention variants (MHA, GQA, MLA) at equal KV-cache size and equal total
-parameters, inside a small decoder-only MoE transformer (RoPE, RMSNorm), trained from scratch on about 2.6B tokens
-on a single Colab T4.
-
-Report these sections, using short bullets or tables:
-
-1. Repo overview
-   - Directory tree (top 2 levels), the purpose of each file, entry points, dependencies, language/framework.
-
-2. Model architecture (exact details)
-   - Block structure (pre-norm or post-norm), order of operations, residual connections.
-   - Embeddings: vocab size, tied or untied input/output matrices, any position embeddings besides RoPE.
-   - Normalization: RMSNorm details (eps, learnable scale, any bias).
-   - FFN: 2-matrix (up/down) or SwiGLU/gated, activation, biases on or off.
-   - Every linear layer: shape and whether it has a bias.
-
-3. Attention variants (the most important section)
-   - MHA, GQA, MLA: exact projection matrices and shapes for each.
-   - GQA: how KV heads are repeated, which dims are cached.
-   - MLA: is Q compressed (q-lora) or direct? Dimensions of the no-RoPE part, the RoPE part and the value
-     head. What exactly is cached at inference: latent only, latent + RoPE key, or expanded K/V? Is the
-     weight-absorption trick implemented or are K and V re-expanded from the latent at every step?
-   - How RoPE is applied in each variant, and the causal mask / attention implementation
-     (manual softmax or scaled_dot_product_attention).
-   - Is the KV cache implemented in generation code for all three variants? State the actual number of
-     elements cached per token per layer for each variant under the default config.
-
-4. Mixture of experts
-   - Router (shape, bias, softmax/sigmoid, top-k selection, whether weights are renormalized).
-   - Expert structure, shared expert (yes/no), expert capacity or token dropping.
-   - Load-balancing method (auxiliary loss, bias-based, none) and its coefficient.
-   - Which metrics about expert usage are logged, if any.
-   - Behavior when --n-experts 1 --top-k 1 (is it exactly a dense FFN?).
-
-5. Tokenizer and data
-   - How the BPE tokenizer is trained (--merges), vocab size formula, special tokens.
-   - Data loading: supported formats, tokenization (online or pre-tokenized), shuffling, train/val split,
-     how "2.6B tokens" would be reached, any streaming support.
-
-6. Training loop
-   - Optimizer and hyperparameters, LR schedule (warmup, decay), gradient clipping, weight decay.
-   - Precision (fp32/fp16/bf16, GradScaler), gradient accumulation, torch.compile, device handling.
-   - Checkpointing and resume: what is saved (model, optimizer, scheduler, RNG, step, data position),
-     and whether resume is exact.
-   - Logging and the metrics JSON schema (--out): list every field.
-   - Evaluation: how validation loss is computed and how often.
-
-7. CLI
-   - Full table of arguments with defaults, types and which ones are ignored by which attention variant.
-
-8. Verification runs (you may run commands but must not change repo files; write outputs only to /tmp)
-   a) Count the parameters with sum(p.numel()) (total) and the active parameters per token for each config:
-      Fixed: --emb-dim 768 --n-layers 21 --n-heads 12 --qk-rope-head-dim 32 --merges 1000 --pos rope
-      Dense (--n-experts 1 --top-k 1):
-        MHA: --attn mha --expert-inner-dim 2544
-        GQA: --attn gqa --n-kv-heads 2 --expert-inner-dim 3184
-        MLA: --attn mla --kv-lora-rank 224 --expert-inner-dim 2768
-      MoE (--n-experts 4 --top-k 2):
-        MHA: --attn mha --expert-inner-dim 632
-        GQA: --attn gqa --n-kv-heads 2 --expert-inner-dim 792
-        MLA: --attn mla --kv-lora-rank 224 --expert-inner-dim 688
-      Report a table: config, total params, active params. My own estimate was about 133.7M total for the
-      dense configs and about 133.3M for the MoE configs. Say where your numbers differ and why.
-   b) For each attention variant, confirm by running generation with the KV cache that the cache size per
-      token per layer equals the number of elements stated in section 3.
-   c) Measure time per training step and tokens/s for 20 steps (batch size 8, context 128 and 512 if memory
-      allows) and peak GPU memory, for dense GQA and MLA. State the hardware.
-   d) Run any existing tests and report pass/fail.
-
-9. Issues
-   - Bugs, TODOs, inconsistencies, unfinished features, anything that would make the three variants unfair to
-     compare (different init, different normalization, different parameter counts, different data order),
-     and anything missing for the planned experiments (metrics, long-context benchmark, resume).
-
-Output: a single markdown report with the sections above, most important facts first. Be concise: tables and
-bullets rather than prose, and short code snippets only where they clarify (max 10 lines each).
+Stage 7B (usability, no changes to the model forward; golden tests unchanged):
+1. Progress: in train, the tqdm bar must show ETA, tokens_seen/total and
+   tokens/s; also print one plain log line (no \r) every N steps (default 25)
+   with step, loss, lr, tok/s, ETA, so a log file is readable. Flush output.
+2. Add colab/launch.py: a single entry point that (a) finds the latest
+   checkpoint for a run in the Drive sync dir, (b) resumes it or starts fresh,
+   (c) runs in the foreground with unbuffered output, (d) writes a log to
+   Drive. Re-running the same command must always continue.
+3. Add `python -m src.status --run-dir ...` output: percent done, tokens
+   seen, ETA, last checkpoint time, last val loss.
+4. Checkpoint cadence: default --save-every-min 20, keep the last 2, and
+   sync each one to Drive immediately after saving.
+5. Colab notebook: update colab/run.ipynb with the setup cell (idempotent)
+   and a monitor cell as above.
+Tests for the new CLI pieces. Report STAGE7B_REPORT.md.
