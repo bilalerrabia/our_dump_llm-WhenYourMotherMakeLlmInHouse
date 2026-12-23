@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import signal
 import subprocess
 import sys
 import time
@@ -34,6 +35,8 @@ if ROOT not in sys.path:
 
 from src import checkpoint as ckpt_ops
 from src import drive_sync
+from src import storage
+from src.data_format import atomic_write_json
 from src.LLM_arch.config import GPTConfig
 from src.LLM_arch.model import (
     GPTModel,
@@ -48,6 +51,98 @@ from src.sharded_data import ChunkedBatchLoader, ShardedBatchLoader, ShardManife
 from src.tokenizer import Tokenizer
 
 _UTC = timezone.utc
+
+
+class PauseController:
+    """Wall-clock deadline + SIGTERM/SIGINT pause requests for a training run.
+
+    ``should_pause()`` returns True once the deadline has elapsed or a signal
+    handler asked the trainer to stop; the training loop checks it only between
+    steps, so the current step always finishes before the full checkpoint,
+    ``PAUSED`` marker and exit code 0 are produced.
+    """
+
+    def __init__(self, max_wallclock_min: float | None = None, *, clock=time.perf_counter):
+        self.max_wallclock_min = (
+            float(max_wallclock_min)
+            if max_wallclock_min is not None and float(max_wallclock_min) > 0
+            else None
+        )
+        self.clock = clock
+        self.deadline = (
+            float(clock()) + self.max_wallclock_min * 60.0
+            if self.max_wallclock_min is not None
+            else None
+        )
+        self.requested = False
+        self.signal_number: int | None = None
+        self._previous_handlers: dict = {}
+        self._installed = False
+
+    def request(self, signal_number: int | None = None) -> None:
+        self.requested = True
+        if signal_number is not None and self.signal_number is None:
+            self.signal_number = int(signal_number)
+
+    def _handler(self, signum, frame) -> None:  # noqa: ARG002 - signal API
+        self.request(signum)
+
+    def install(self, signals=None) -> "PauseController":
+        """Install handlers for SIGTERM and SIGINT (main thread only)."""
+        if signals is None:
+            signals = (signal.SIGTERM, signal.SIGINT)
+        for signum in signals:
+            try:
+                previous = signal.getsignal(signum)
+                signal.signal(signum, self._handler)
+            except (ValueError, OSError, AttributeError):
+                continue
+            self._previous_handlers[signum] = previous
+        self._installed = True
+        return self
+
+    def restore(self) -> None:
+        if not self._installed:
+            return
+        for signum, previous in self._previous_handlers.items():
+            try:
+                signal.signal(signum, previous)
+            except (ValueError, OSError, AttributeError):
+                pass
+        self._previous_handlers = {}
+        self._installed = False
+
+    def wallclock_expired(self) -> bool:
+        return self.deadline is not None and float(self.clock()) >= self.deadline
+
+    def should_pause(self) -> bool:
+        return bool(self.requested or self.wallclock_expired())
+
+    def signal_name(self) -> str | None:
+        if self.signal_number is None:
+            return None
+        try:
+            return signal.Signals(self.signal_number).name
+        except ValueError:
+            return str(self.signal_number)
+
+    def reason(self) -> str:
+        if self.requested:
+            name = self.signal_name()
+            return f"signal({name or 'unknown'})"
+        if self.wallclock_expired():
+            return f"max_wallclock_min={self.max_wallclock_min:g}"
+        return "signal"
+
+
+def _malloc_trim() -> None:
+    """Return free heap pages to the OS (glibc only; cheap no-op elsewhere)."""
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _now() -> str:
@@ -565,6 +660,8 @@ def train_model(
     sync_dir: str | None = None,
     sync_keep_last: int = drive_sync.DEFAULT_SYNC_KEEP_LAST,
     sync_max_bytes: int = drive_sync.DEFAULT_SYNC_MAX_BYTES,
+    max_wallclock_min: float | None = None,
+    pause_controller: PauseController | None = None,
 ) -> tuple[dict, GPTModel]:
     if device is None:
         device = torch.device("cpu")
@@ -574,6 +671,17 @@ def train_model(
     if precision == "fp16" and device.type != "cuda":
         raise ValueError(
             "fp16 autocast requires a CUDA device; pass --precision fp32 on CPU"
+        )
+    if pause_controller is None:
+        pause_controller = PauseController(max_wallclock_min)
+    elif (
+        max_wallclock_min is not None
+        and float(max_wallclock_min) > 0
+        and pause_controller.max_wallclock_min is None
+    ):
+        pause_controller.max_wallclock_min = float(max_wallclock_min)
+        pause_controller.deadline = (
+            time.perf_counter() + float(max_wallclock_min) * 60.0
         )
     if micro_batch is None:
         micro_batch = int(batch_size)
@@ -669,6 +777,9 @@ def train_model(
     interval_grad_sum = 0.0
     interval_nonfinite_grads = 0
     interval_checkpoint_time = 0.0
+    paused = False
+    pause_reason: str | None = None
+    paused_step = 0
 
     logger = JSONLLogger(metrics_jsonl, append=True) if metrics_jsonl else None
     summary_path = summary_json
@@ -891,6 +1002,34 @@ def train_model(
         last_save_wall = time.time()
         return path
 
+    def _paused_marker_folders() -> list[str]:
+        folders: list[str] = []
+        for folder in (run_dir or ckpt_dir, sync_dir):
+            if folder and folder not in folders:
+                folders.append(folder)
+        return folders
+
+    def _write_paused_marker(completed_steps: int, reason: str | None) -> None:
+        payload = {
+            "step": int(completed_steps),
+            "reason": reason,
+            "max_wallclock_min": max_wallclock_min,
+            "tokens_seen": int(tokens_seen),
+            "timestamp": _now(),
+        }
+        for folder in _paused_marker_folders():
+            os.makedirs(folder, exist_ok=True)
+            atomic_write_json(os.path.join(folder, ckpt_ops.PAUSED_NAME), payload)
+
+    def _clear_paused_markers() -> None:
+        for folder in _paused_marker_folders():
+            path = os.path.join(folder, ckpt_ops.PAUSED_NAME)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
     def _summary(status: str) -> dict:
         val_loss = final_val if final_val is not None else float("nan")
         return {
@@ -930,6 +1069,9 @@ def train_model(
             "git_commit": get_git_commit(),
             "checkpoint_path": checkpoint_path_latest,
             "status": status,
+            "paused": bool(paused),
+            "pause_reason": pause_reason,
+            "paused_step": int(paused_step) if paused else None,
             "precision": precision,
             "seed": int(seed),
             "micro_batch": int(micro_batch),
@@ -944,6 +1086,7 @@ def train_model(
     )
     session_tokens = 0
     session_train_time = 0.0
+    _clear_paused_markers()
     progress = tqdm(
         range(start_step, steps),
         desc=f"train {cfg.attn_impl}/{cfg.pos_encoding}",
@@ -953,6 +1096,13 @@ def train_model(
     )
 
     for step in progress:
+        if pause_controller.requested and step > start_step:
+            # Signal arrived between steps: checkpoint the completed steps.
+            paused = True
+            pause_reason = pause_controller.reason()
+            completed_steps = step
+            paused_step = int(step)
+            break
         pre_data_state = None
         pre_gen_state = None
         while True:
@@ -1151,6 +1301,12 @@ def train_model(
             )
 
         completed_steps = step + 1
+        if completed_steps < steps and pause_controller.should_pause():
+            # Finish the current step, then pause cleanly before eval/save.
+            paused = True
+            pause_reason = pause_controller.reason()
+            paused_step = int(completed_steps)
+            break
         need_eval = False
         if eval_every > 0 and completed_steps % eval_every == 0:
             need_eval = True
@@ -1246,9 +1402,28 @@ def train_model(
             save_run_checkpoint(completed_steps)
             interval_checkpoint_time += time.perf_counter() - ckpt_start
 
+        if completed_steps % 100 == 0:
+            _malloc_trim()
+
     progress.close()
 
-    if final_val is None or last_eval_step != steps:
+    if paused:
+        if ckpt_dir is not None:
+            ckpt_start = time.perf_counter()
+            save_run_checkpoint(completed_steps)
+            interval_checkpoint_time += time.perf_counter() - ckpt_start
+        _write_paused_marker(completed_steps, pause_reason)
+        if summary_path is not None:
+            write_summary_atomic(summary_path, _summary("paused"))
+            _sync_logs()
+        print(
+            f"[paused] {pause_reason} at step {completed_steps}/"
+            f"{total_steps_scheduled} | checkpoint + "
+            f"{ckpt_ops.PAUSED_NAME} marker written | re-run to resume",
+            flush=True,
+        )
+
+    if not paused and (final_val is None or last_eval_step != steps):
         eval_start = time.perf_counter()
         final_val = _eval_with_amp(
             model,
@@ -1311,12 +1486,12 @@ def train_model(
         last_eval_step = steps
         last_eval_tokens = tokens_seen
 
-    if save_at_end and ckpt_dir is not None:
+    if save_at_end and not paused and ckpt_dir is not None:
         ckpt_start = time.perf_counter()
         save_run_checkpoint(steps)
         interval_checkpoint_time += time.perf_counter() - ckpt_start
 
-    if summary_path is not None:
+    if summary_path is not None and not paused:
         write_summary_atomic(
             summary_path,
             _summary("complete" if steps >= total_steps_scheduled else "running"),
@@ -1362,7 +1537,10 @@ def train_model(
         "train_curve": train_curve,
         "val_curve": val_curve,
         "step_losses": step_losses,
-        "final_val_loss": round(final_val, 4),
+        "final_val_loss": round(final_val, 4) if final_val is not None else None,
+        "paused": bool(paused),
+        "pause_reason": pause_reason,
+        "paused_step": int(paused_step) if paused else None,
         "torch_version": torch.__version__,
         "manifest_hash": manifest_hash,
         "tokenizer_hash": tokenizer_hash,
@@ -1426,9 +1604,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Checkpointing / resume / logging.
     parser.add_argument("--run-dir", default="results/runs/default")
     parser.add_argument("--resume", default="auto")
-    parser.add_argument("--save-every-min", type=float, default=20.0)
+    parser.add_argument("--save-every-min", type=float, default=10.0)
     parser.add_argument("--keep-last", type=int, default=2)
     parser.add_argument("--keep-best", type=int, default=1)
+    parser.add_argument(
+        "--max-wallclock-min",
+        type=float,
+        default=None,
+        help=(
+            "pause after N wall-clock minutes: finish the current step, write a "
+            "full checkpoint and a PAUSED marker, then exit with code 0 "
+            "(re-run to resume). SIGTERM/SIGINT pause the same way."
+        ),
+    )
+    parser.add_argument(
+        "--state-root",
+        default=None,
+        help=(
+            "persistent state root; when --sync-dir is omitted the run syncs to "
+            "<state-root>/runs/<run name> (Kaggle: /kaggle/working/state)"
+        ),
+    )
     parser.add_argument("--ckpt-dir", default=None)
     parser.add_argument(
         "--save-at-end",
@@ -1644,6 +1840,14 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     run_dir = args.run_dir
+    sync_dir = args.sync_dir
+    run_name = os.path.basename(os.path.normpath(run_dir)) or "run"
+    if sync_dir is None:
+        state_root = args.state_root
+        if state_root is None and storage.detect_backend() == "kaggle":
+            state_root = storage.default_state_root("kaggle")
+        if state_root is not None:
+            sync_dir = storage.run_sync_dir(state_root, run_name)
     ckpt_dir = args.ckpt_dir or os.path.join(run_dir, ckpt_ops.CHECKPOINT_DIRNAME)
     metrics_jsonl = args.metrics_jsonl or os.path.join(run_dir, "metrics.jsonl")
     summary_json = args.summary_json or os.path.join(run_dir, "summary.json")
@@ -1651,52 +1855,61 @@ def main(argv: list[str] | None = None) -> None:
     print(
         f"[run] dir={run_dir} steps={steps} resume={args.resume} "
         f"precision={args.precision} tokens/step="
-        f"{micro_batch * grad_accum * args.context_length}"
+        f"{micro_batch * grad_accum * args.context_length} "
+        f"sync={sync_dir} max_wallclock_min={args.max_wallclock_min}"
     )
-    metrics, _ = train_model(
-        cfg,
-        train_data,
-        val_data,
-        steps=steps,
-        batch_size=micro_batch,
-        micro_batch=micro_batch,
-        grad_accum=grad_accum,
-        lr=args.lr,
-        lr_min_frac=args.lr_min_frac,
-        warmup_steps=args.warmup_steps,
-        weight_decay=args.weight_decay,
-        beta1=args.beta1,
-        beta2=args.beta2,
-        grad_clip=args.grad_clip,
-        eval_every=args.eval_every,
-        eval_batches=eval_batches,
-        seed=args.seed,
-        device=device,
-        log_every=args.log_every,
-        checkpoint_path=args.ckpt,
-        precision=args.precision,
-        data_loader=data_loader_arg,
-        data_seed=data_seed,
-        eval_every_tokens=args.eval_every_tokens,
-        compile_model=args.compile_model,
-        save_every_min=args.save_every_min,
-        keep_last=args.keep_last,
-        keep_best=args.keep_best,
-        run_dir=run_dir,
-        ckpt_dir=ckpt_dir,
-        resume=args.resume,
-        metrics_jsonl=metrics_jsonl,
-        summary_json=summary_json,
-        manifest_hash=manifest_hash,
-        tokenizer_hash=tokenizer_hash,
-        dataset_desc=dataset_desc,
-        tokenizer_desc=tokenizer_desc,
-        save_at_end=args.save_at_end,
-        total_tokens=args.total_tokens or None,
-        sync_dir=args.sync_dir,
-        sync_keep_last=args.sync_keep_last,
-        sync_max_bytes=int(args.sync_max_gb * 1024**3) if args.sync_max_gb > 0 else 0,
-    )
+    pause_controller = PauseController(args.max_wallclock_min).install()
+    try:
+        metrics, _ = train_model(
+            cfg,
+            train_data,
+            val_data,
+            steps=steps,
+            batch_size=micro_batch,
+            micro_batch=micro_batch,
+            grad_accum=grad_accum,
+            lr=args.lr,
+            lr_min_frac=args.lr_min_frac,
+            warmup_steps=args.warmup_steps,
+            weight_decay=args.weight_decay,
+            beta1=args.beta1,
+            beta2=args.beta2,
+            grad_clip=args.grad_clip,
+            eval_every=args.eval_every,
+            eval_batches=eval_batches,
+            seed=args.seed,
+            device=device,
+            log_every=args.log_every,
+            checkpoint_path=args.ckpt,
+            precision=args.precision,
+            data_loader=data_loader_arg,
+            data_seed=data_seed,
+            eval_every_tokens=args.eval_every_tokens,
+            compile_model=args.compile_model,
+            save_every_min=args.save_every_min,
+            keep_last=args.keep_last,
+            keep_best=args.keep_best,
+            run_dir=run_dir,
+            ckpt_dir=ckpt_dir,
+            resume=args.resume,
+            metrics_jsonl=metrics_jsonl,
+            summary_json=summary_json,
+            manifest_hash=manifest_hash,
+            tokenizer_hash=tokenizer_hash,
+            dataset_desc=dataset_desc,
+            tokenizer_desc=tokenizer_desc,
+            save_at_end=args.save_at_end,
+            total_tokens=args.total_tokens or None,
+            sync_dir=sync_dir,
+            sync_keep_last=args.sync_keep_last,
+            sync_max_bytes=int(args.sync_max_gb * 1024**3)
+            if args.sync_max_gb > 0
+            else 0,
+            max_wallclock_min=args.max_wallclock_min,
+            pause_controller=pause_controller,
+        )
+    finally:
+        pause_controller.restore()
 
     out_path = args.out
     if out_path is None:
@@ -1709,11 +1922,20 @@ def main(argv: list[str] | None = None) -> None:
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 
-    print(
-        f"[done] final val loss {metrics['final_val_loss']:.4f} | "
-        f"{metrics['tokens_per_s']:,} tok/s | {metrics['elapsed_s']}s"
-    )
-    print(f"[done] metrics -> {out_path}")
+    if metrics.get("paused"):
+        print(
+            f"[paused] step {metrics.get('paused_step')}/"
+            f"{metrics.get('steps')} | {metrics.get('pause_reason')} | "
+            f"PAUSED marker written; re-run the same command to resume "
+            f"(elapsed {metrics['elapsed_s']}s)"
+        )
+        print(f"[paused] metrics -> {out_path}")
+    else:
+        print(
+            f"[done] final val loss {metrics['final_val_loss']:.4f} | "
+            f"{metrics['tokens_per_s']:,} tok/s | {metrics['elapsed_s']}s"
+        )
+        print(f"[done] metrics -> {out_path}")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.LLM_arch.presets import CACHE_PAIRS, MHA_REFERENCE, attention_kwargs
+from src import storage
 from src.drive_sync import directory_bytes
 from src.match_configs import match_inner_dim
 
@@ -377,18 +378,33 @@ def _manifest_vocab(manifest_path: str) -> int:
     return int(data.get("vocab_size", 8192))
 
 
-def sweep(args: argparse.Namespace) -> dict:
-    work_dir = Path(args.work_dir)
-    drive_root = Path(args.drive_root)
-    runs_root = work_dir / "runs"
-    sync_root = drive_root / "runs"
-    runs_root.mkdir(parents=True, exist_ok=True)
-    sync_root.mkdir(parents=True, exist_ok=True)
+def resolve_sweep_paths(args) -> dict:
+    """Resolve work/state roots and the data manifest via ``--state-root``.
 
-    matching = None
-    if args.matching_json and Path(args.matching_json).is_file():
-        matching = _read_json(Path(args.matching_json))
-    config = {
+    ``--drive-root`` remains accepted as a legacy alias for ``--state-root``.
+    On Kaggle the state root defaults to ``/kaggle/working/state`` and the
+    data manifest is discovered under ``/kaggle/input``.
+    """
+    resolved = storage.resolve_storage(
+        state_root=args.state_root,
+        drive_root=args.drive_root,
+        work_root=args.work_dir,
+    )
+    data_manifest = args.data_manifest or storage.find_data_manifest(resolved)
+    if not data_manifest:
+        data_manifest = "/content/data/manifest.json"
+    return {
+        "backend": resolved.backend,
+        "work_dir": str(resolved.work_root),
+        "state_root": str(resolved.state_root),
+        "data_manifest": data_manifest,
+        "manifest_from_storage": args.data_manifest is None,
+    }
+
+
+def config_from_args(args, matching: dict | None = None) -> dict:
+    """Build the run config dict used by :func:`build_train_command`."""
+    return {
         "data_manifest": args.data_manifest,
         "matching": matching,
         "vocab_size": args.vocab_size or _manifest_vocab(args.data_manifest),
@@ -421,6 +437,21 @@ def sweep(args: argparse.Namespace) -> dict:
         "kv_lora_rank_override": args.kv_lora_rank_override,
         "qk_rope_head_dim_override": args.qk_rope_head_dim_override,
     }
+
+
+def sweep(args: argparse.Namespace) -> dict:
+    paths = resolve_sweep_paths(args)
+    args.data_manifest = paths["data_manifest"]
+    work_dir = Path(paths["work_dir"])
+    runs_root = work_dir / "runs"
+    sync_root = Path(paths["state_root"]) / "runs"
+    runs_root.mkdir(parents=True, exist_ok=True)
+    sync_root.mkdir(parents=True, exist_ok=True)
+
+    matching = None
+    if args.matching_json and Path(args.matching_json).is_file():
+        matching = _read_json(Path(args.matching_json))
+    config = config_from_args(args, matching)
     runs_list = (
         [s for s in args.runs.split(",") if s.strip()] if args.runs else None
     )
@@ -550,9 +581,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--include-sweep", action="store_true")
-    parser.add_argument("--work-dir", default="/content/work")
-    parser.add_argument("--drive-root", default="/content/drive/MyDrive/our_llm")
-    parser.add_argument("--data-manifest", default="/content/data/manifest.json")
+    parser.add_argument(
+        "--state-root",
+        default=None,
+        help="persistent state root (default: Kaggle /kaggle/working/state, Colab Drive, ./state)",
+    )
+    parser.add_argument(
+        "--drive-root",
+        default=None,
+        help="legacy alias for --state-root",
+    )
+    parser.add_argument("--work-dir", default=None)
+    parser.add_argument("--data-manifest", default=None)
     parser.add_argument("--matching-json", default=None)
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument("--target-params", type=int, default=133_700_000)
@@ -577,7 +617,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--precision", default="fp16")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--save-every-min", type=float, default=20.0)
+    parser.add_argument("--save-every-min", type=float, default=10.0)
     parser.add_argument("--sync-keep-last", type=int, default=2)
     parser.add_argument("--sync-max-gb", type=float, default=3.7)
     parser.add_argument("--kv-lora-rank-override", type=int, default=None)

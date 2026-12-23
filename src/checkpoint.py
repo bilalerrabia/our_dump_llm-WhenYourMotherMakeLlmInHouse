@@ -15,6 +15,7 @@ FORMAT_VERSION = 1
 CHECKPOINT_DIRNAME = "checkpoints"
 LATEST_NAME = "latest.json"
 BEST_NAME = "best.pt"
+PAUSED_NAME = "PAUSED"
 _STEP_RE = re.compile(r"^step_(\d+)\.pt$")
 
 

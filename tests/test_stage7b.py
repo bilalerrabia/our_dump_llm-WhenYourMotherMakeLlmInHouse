@@ -127,13 +127,13 @@ def test_progress_bar_has_eta_tokens_rate_and_plain_log_lines(tmp_path, capsys):
 def test_stage7b_cli_defaults_log_every_and_checkpoint_cadence():
     args = train_parse_args([])
     assert args.log_every == 25
-    assert args.save_every_min == 20.0
+    assert args.save_every_min == 10.0
     assert args.keep_last == 2
     assert args.sync_keep_last == 2
 
     sweep_args = sweep_parse_args([])
     assert sweep_args.log_every == 25
-    assert sweep_args.save_every_min == 20.0
+    assert sweep_args.save_every_min == 10.0
     assert sweep_args.sync_keep_last == 2
 
 

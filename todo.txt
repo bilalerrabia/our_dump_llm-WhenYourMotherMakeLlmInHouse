@@ -1,15 +1,28 @@
-Stage 7B (usability, no changes to the model forward; golden tests unchanged):
-1. Progress: in train, the tqdm bar must show ETA, tokens_seen/total and
-   tokens/s; also print one plain log line (no \r) every N steps (default 25)
-   with step, loss, lr, tok/s, ETA, so a log file is readable. Flush output.
-2. Add colab/launch.py: a single entry point that (a) finds the latest
-   checkpoint for a run in the Drive sync dir, (b) resumes it or starts fresh,
-   (c) runs in the foreground with unbuffered output, (d) writes a log to
-   Drive. Re-running the same command must always continue.
-3. Add `python -m src.status --run-dir ...` output: percent done, tokens
-   seen, ETA, last checkpoint time, last val loss.
-4. Checkpoint cadence: default --save-every-min 20, keep the last 2, and
-   sync each one to Drive immediately after saving.
-5. Colab notebook: update colab/run.ipynb with the setup cell (idempotent)
-   and a monitor cell as above.
-Tests for the new CLI pieces. Report STAGE7B_REPORT.md.
+Goal: make training survive short/limited GPU sessions and run on Kaggle (T4 x2,
+~12 h sessions, ~30 GPU-h/week, 20 GB working dir, internet on). No changes to
+the model forward; golden tests unchanged; CPU tests only.
+
+1. --max-wallclock-min N: when N minutes of wall-clock have elapsed, finish the
+   current step, write a full checkpoint (model, optimizer, scheduler, scaler,
+   RNG, data state), write a PAUSED marker file, and exit with code 0. Re-running
+   resumes. Also handle SIGTERM/SIGINT the same way.
+2. Checkpoint cadence default 10 min (Drive/Kaggle sync still immediate), keep
+   last 2.
+3. Storage abstraction: replace the hardcoded Drive paths with a --state-root
+   option; add a Kaggle backend: auto-detect /kaggle/working and /kaggle/input,
+   write state to /kaggle/working/state, and provide kaggle/push_state.py and
+   kaggle/pull_state.py that upload/download the run state (one full checkpoint,
+   best.pt, metrics.jsonl, summary.json, train.log) as a private Kaggle Dataset
+   via the kaggle API (token from Kaggle Secrets), with size checks (< 19 GB).
+4. kaggle/run_pair.py: start two independent runs in parallel, one per GPU
+   (CUDA_VISIBLE_DEVICES=0/1), each with its own run dir and log, same
+   --max-wallclock-min; report if either exits with an error; make sure
+   dataloader RAM (memmap) and Python memory stay small.
+5. kaggle/run.ipynb: an idempotent notebook: install deps (do not reinstall
+   torch), pull state if present, run_pair, then push state. Include a monitor
+   cell that prints the last 5 plain [train] lines.
+6. Data: script to upload the prepared chunk (chunk_000, ~1.3 GB) as a Kaggle
+   Dataset and make the notebook read it from /kaggle/input.
+7. Tests: wall-clock pause/resume equals an uninterrupted run (CPU, tiny),
+   SIGTERM handling, state push/pull with a mocked API.
+Report: STAGE8_REPORT.md including the exact Kaggle setup steps.

@@ -126,17 +126,39 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   --resume auto` in the foreground, echoes unbuffered output and appends it to
   `<sync-dir>/train.log` (re-running the same command continues); `src.status`
   adds percent done, tokens seen/total and last-checkpoint UTC time; CLI cadence
-  defaults `--save-every-min 20`, `--keep-last 2` (sweep/lr_pilot match), each
+  defaults `--save-every-min 10`, `--keep-last 2` (sweep/lr_pilot match), each
   checkpoint synced to Drive immediately after save; `colab/run.ipynb` updated
   with idempotent setup cell, optional launch cell and status monitor cell.
   Tests: `tests/test_stage7b.py`.
+- Stage 8 harness: `src/storage.py` (backend auto-detect kaggle/colab/local,
+  `--state-root` replacing hardcoded Drive paths with `--drive-root` legacy
+  alias; Kaggle state `/kaggle/working/state`, work `/kaggle/working/work`,
+  `/kaggle/input` manifest discovery preferring `chunk_000`); `src/train.py`
+  `--max-wallclock-min` + `PauseController` (`--state-root` auto-sync on Kaggle):
+  between steps finish current step, save full checkpoint via `save_run_checkpoint`
+  (model/optimizer/scheduler/scaler/RNG/data_state), write `PAUSED` marker in
+  run dir + sync dir, summary `status="paused"`, skip final eval/save, exit 0;
+  SIGTERM/SIGINT install/restored in `main()` pause the same way; re-run clears
+  markers and resumes (`pause_reason`, `paused_step` in summary/metrics);
+  `_malloc_trim` every 100 steps; `src/kaggle_state.py` (state snapshot
+  selection: one latest full ckpt + best.pt + latest.json + metrics/summary/log,
+  flattened for Kaggle API dir-skip, `state_manifest.json` sizes+sha256,
+  <19 GB check `19e9` bytes, `apply_kaggle_secrets` env/Secrets/kaggle.json,
+  private Dataset `our-llm-state-<slug>`, create-new vs create-version,
+  verified pull back into checkpoints layout); `kaggle/push_state.py`,
+  `kaggle/pull_state.py`, `kaggle/upload_data.py` (chunk_000 dataset),
+  `kaggle/run_pair.py` (two runs parallel, CUDA_VISIBLE_DEVICES=0/1, own run/state
+  dirs + logs, same `--max-wallclock-min`, spec or JSON config, error report,
+  low-memory env), `kaggle/monitor.py` (last 5 plain `[train]` lines),
+  `kaggle/run.ipynb` (idempotent setup/pull/data/run_pair/push/monitor).
+  Tests: `tests/test_stage8.py`; docs: `STAGE8_REPORT.md`.
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
   append-only JSONL + summary, expert stats and SDPA backend logging. CLI
   defaults: ctx512, micro8, global batch 131072, lr3e-4 cosine to 10%,
   warmup auto 2.5%, wd0.1, betas(0.9,0.95), clip1.0, precision fp16 (CPU pass
-  `--precision fp32`); `--log-every 25`, `--save-every-min 20`,
+  `--precision fp32`); `--log-every 25`, `--save-every-min 10`,
   `--keep-last 2`.
 - `src/compare.py` — table over `results/*.json`, writes `results/summary.md`.
 
@@ -149,7 +171,7 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   `causel_attention.py` keeps the filename typo.
 
 ## Commands
-- Test: `make test` (`uv run pytest -q`) — 268 tests (267 passed, 1 CUDA-only skipped on CPU).
+- Test: `make test` (`uv run pytest -q`) — 282 tests (281 passed, 1 CUDA-only skipped on CPU).
 - Stage 4 inference bench: `python -m src.bench_infer --matching-json
   results/matching.json --presets mha_ref:mha,gqa2_mla224:gqa,gqa2_mla224:mla
   --contexts 512,1024,2048,4096,8192 --batch-sizes 1,8 --mla-decode-mode both
@@ -161,6 +183,18 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 - Colab single-run launcher: `python colab/launch.py --run-name NAME
   --data-manifest MANIFEST [train flags]` (finds latest Drive-sync checkpoint,
   `--resume auto`, foreground unbuffered, appends `<sync-dir>/train.log`).
+- Kaggle state push/pull: `python kaggle/push_state.py --run NAME --state-root
+  /kaggle/working/state`; `python kaggle/pull_state.py --run NAME --missing-ok`.
+- Kaggle pair runner: `python kaggle/run_pair.py --specs SPEC_A SPEC_B
+  --data-manifest MANIFEST --max-wallclock-min 690 --sweep-flags "--precision
+  fp16 --device cuda"`.
+- Kaggle data upload: `python kaggle/upload_data.py --chunk-dir chunk_000
+  --dataset-name our-llm-data-chunk-000`.
+- Wall-clock pause: `python -m src.train ... --max-wallclock-min 690
+  --state-root /kaggle/working/state` (writes full checkpoint + `PAUSED`,
+  exits 0; re-run resumes; SIGTERM/SIGINT pause the same way).
+- Storage note: on Kaggle `src.train` without `--sync-dir`/`--state-root`
+  auto-syncs to `/kaggle/working/state/runs/<run name>`.
 - Colab sweep: `python colab/sweep.py --include-sweep ...` (see colab/run.ipynb);
   supports `--lr/--lr-min-frac/--warmup-steps/--sync-keep-last/--sync-max-gb`
   pass-through, `--sweep-presets/--sweep-seeds`, `--run-order`, and prints per-run

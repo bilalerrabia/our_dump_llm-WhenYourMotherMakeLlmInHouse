@@ -37,11 +37,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import checkpoint as ckpt_ops
+from src import storage
 
-DEFAULT_WORK_DIR = "/content/work"
-DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/our_llm"
 LOG_NAME = "train.log"
-_RESERVED_ARGS = {"--run-dir", "--sync-dir"}
+DEFAULT_WORK_DIR = None  # resolved by src.storage (Colab /content/work, Kaggle, local)
+DEFAULT_DRIVE_ROOT = None  # legacy default; use --state-root
+_RESERVED_ARGS = {"--run-dir", "--sync-dir", "--state-root"}
 
 
 def _now() -> str:
@@ -85,9 +86,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="run name; derives <work-dir>/runs/<name> and <drive-root>/runs/<name>",
     )
     parser.add_argument("--run-dir", default=None, help="local run directory")
-    parser.add_argument("--sync-dir", default=None, help="Drive sync directory for the run")
+    parser.add_argument(
+        "--state-root",
+        default=None,
+        help=(
+            "persistent state root (default: Kaggle /kaggle/working/state, "
+            "Colab Drive, ./state); the run syncs to <state-root>/runs/<name>"
+        ),
+    )
+    parser.add_argument(
+        "--drive-root",
+        default=None,
+        help="legacy alias for --state-root",
+    )
+    parser.add_argument("--sync-dir", default=None, help="state sync directory for the run")
     parser.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
-    parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
     parser.add_argument(
         "--log-file",
         default=None,
@@ -141,10 +154,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if not name:
         source = args.run_dir or args.sync_dir
         name = os.path.basename(os.path.normpath(source))
+    resolved = storage.resolve_storage(
+        state_root=args.state_root,
+        drive_root=args.drive_root,
+        work_root=args.work_dir,
+    )
     if args.run_dir is None:
-        args.run_dir = os.path.join(args.work_dir, "runs", name)
+        args.run_dir = resolved.run_work_dir(name)
     if args.sync_dir is None:
-        args.sync_dir = os.path.join(args.drive_root, "runs", name)
+        args.sync_dir = resolved.run_state_dir(name)
     if args.log_file is None:
         args.log_file = os.path.join(args.sync_dir, LOG_NAME)
     args.run_dir = os.path.abspath(os.path.expanduser(args.run_dir))
