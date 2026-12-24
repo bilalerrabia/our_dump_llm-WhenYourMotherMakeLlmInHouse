@@ -16,5 +16,6 @@ datasets>=2.18
 tokenizers>=0.19,<1.0
 matplotlib>=3.8
 pyarrow>=15
-# Kaggle API for kaggle/push_state.py, pull_state.py and upload_data.py (small pure-Python package; never pulls torch).
-kaggle>=1.6
+# Kaggle API for kaggle_tools/push_state.py, pull_state.py and upload_data.py
+# (small pure-Python package; never pulls torch). 1.8.4 verified; 2.x untested.
+kaggle>=1.7,<2

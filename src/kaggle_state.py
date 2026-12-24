@@ -147,7 +147,8 @@ def get_kaggle_api(api=None, *, apply_secrets: bool = True):
         from kaggle.api.kaggle_api_extended import KaggleApi  # type: ignore
     except Exception as exc:  # pragma: no cover - depends on install
         raise KaggleStateError(
-            "the `kaggle` package is required (pip install kaggle)"
+            "the `kaggle` package is required "
+            f"(pip install 'kaggle>=1.7,<2'): {exc!r}"
         ) from exc
     client = KaggleApi()
     client.authenticate()
@@ -466,7 +467,7 @@ def push_state(
             title=f"our-llm state {run_name}",
             description=(
                 f"Training state for run {run_name} (step {manifest.get('step')}, "
-                f"created {manifest['created_at']}). Private; pushed by kaggle/push_state.py."
+                f"created {manifest['created_at']}). Private; pushed by kaggle_tools/push_state.py."
             ),
             private=private,
         )

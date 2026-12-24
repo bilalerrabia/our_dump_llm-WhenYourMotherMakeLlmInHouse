@@ -18,9 +18,9 @@ import pytest
 import torch
 
 from colab import launch, sweep
-from kaggle import monitor as kaggle_monitor
-from kaggle import run_pair as run_pair_mod
-from kaggle.upload_data import upload_chunk_dataset
+from kaggle_tools import monitor as kaggle_monitor
+from kaggle_tools import run_pair as run_pair_mod
+from kaggle_tools.upload_data import upload_chunk_dataset
 from src import checkpoint as ckpt_ops
 from src import kaggle_state, storage
 from src import train as train_mod
@@ -843,7 +843,9 @@ def test_run_pair_config_runs_two_tiny_cpu_jobs_and_reports_errors(tmp_path):
 
 
 def test_kaggle_notebook_idempotent_setup_pull_run_pair_push_monitor():
-    notebook = json.loads((ROOT / "kaggle" / "run.ipynb").read_text(encoding="utf-8"))
+    notebook = json.loads(
+        (ROOT / "kaggle_tools" / "run.ipynb").read_text(encoding="utf-8")
+    )
     assert notebook["nbformat"] == 4
     cells = notebook["cells"]
     code_sources = [
@@ -874,6 +876,7 @@ def test_kaggle_notebook_idempotent_setup_pull_run_pair_push_monitor():
     assert '".staging"' in joined
     setup_cell = next(s for s in code_sources if "requirements-colab.txt" in s)
     assert "STATE_ROOT" in setup_cell and "mkdir" in setup_cell
+    assert '[sys.executable, "-m", "pip", "install"' in setup_cell
     monitor_cell = next(s for s in code_sources if "print_last_train_lines" in s)
     assert ", 5)" in monitor_cell
     pull_cell = next(
@@ -910,3 +913,57 @@ def test_kaggle_monitor_prints_last_five_plain_train_lines(tmp_path, capsys):
     assert out == got
     assert all(line.startswith("[train]") for line in out)
     assert kaggle_monitor.last_train_lines(str(tmp_path / "missing.log"), 5) == []
+
+
+def test_kaggle_api_import_error_reports_original_exception(monkeypatch):
+    monkeypatch.setitem(sys.modules, "kaggle", None)
+    with pytest.raises(kaggle_state.KaggleStateError) as excinfo:
+        kaggle_state.get_kaggle_api(apply_secrets=False)
+    message = str(excinfo.value)
+    assert "ModuleNotFoundError" in message
+    assert "kaggle" in message
+
+
+def test_kaggle_api_loader_resolves_pip_package_with_repo_root_first(tmp_path):
+    """A fake installed `kaggle` package must win despite repo root on sys.path."""
+    assert not (ROOT / "kaggle" / "__init__.py").exists()
+    fake_site = tmp_path / "site-packages"
+    package = fake_site / "kaggle"
+    (package / "api").mkdir(parents=True)
+    (package / "__init__.py").write_text('"""fake kaggle package"""\n', encoding="utf-8")
+    (package / "api" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "api" / "kaggle_api_extended.py").write_text(
+        "class KaggleApi:\n"
+        "    def __init__(self):\n"
+        "        self.authenticated = False\n"
+        "    def authenticate(self):\n"
+        "        self.authenticated = True\n",
+        encoding="utf-8",
+    )
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {str(fake_site)!r})\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "from src import kaggle_state\n"
+        "client = kaggle_state.get_kaggle_api(apply_secrets=False)\n"
+        "print(json.dumps({\n"
+        "    'module': type(client).__module__,\n"
+        "    'package_file': sys.modules['kaggle'].__file__,\n"
+        "    'authenticated': client.authenticated,\n"
+        "}))\n"
+    )
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["module"] == "kaggle.api.kaggle_api_extended"
+    assert Path(payload["package_file"]).resolve() == (package / "__init__.py").resolve()
+    assert payload["authenticated"] is True
+    assert not (ROOT / "kaggle").exists()

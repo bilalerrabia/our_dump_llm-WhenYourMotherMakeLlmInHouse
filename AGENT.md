@@ -145,13 +145,13 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
   flattened for Kaggle API dir-skip, `state_manifest.json` sizes+sha256,
   <19 GB check `19e9` bytes, `apply_kaggle_secrets` env/Secrets/kaggle.json,
   private Dataset `our-llm-state-<slug>`, create-new vs create-version,
-  verified pull back into checkpoints layout); `kaggle/push_state.py`,
-  `kaggle/pull_state.py`, `kaggle/upload_data.py` (chunk_000 dataset),
-  `kaggle/run_pair.py` (two runs parallel, CUDA_VISIBLE_DEVICES=0/1, own run/state
+  verified pull back into checkpoints layout); `kaggle_tools/push_state.py`,
+  `kaggle_tools/pull_state.py`, `kaggle_tools/upload_data.py` (chunk_000 dataset),
+  `kaggle_tools/run_pair.py` (two runs parallel, CUDA_VISIBLE_DEVICES=0/1, own run/state
   dirs + logs, same `--max-wallclock-min`, spec or JSON config, error report,
-  low-memory env), `kaggle/monitor.py` (last 5 plain `[train]` lines),
-  `kaggle/run.ipynb` (idempotent setup/pull/data/run_pair/push/monitor).
-  Tests: `tests/test_stage8.py`; docs: `STAGE8_REPORT.md`.
+  low-memory env), `kaggle_tools/monitor.py` (last 5 plain `[train]` lines),
+  `kaggle_tools/run.ipynb` (idempotent setup/pull/data/run_pair/push/monitor).
+  Tests: `tests/test_stage8.py`; docs: `STAGE8B_REPORT.md`.
 - `src/train.py` — training CLI: old tiny-corpus path plus Stage 2
   `--data-manifest` sharded loader; accumulation/AMP/GradScaler, scheduler skip
   on overflow, CUDA OOM micro-batch halving, atomic exact-resume checkpoints,
@@ -183,12 +183,12 @@ with a reason. `PLAN.md` is the modernization roadmap; `results/summary.md` hold
 - Colab single-run launcher: `python colab/launch.py --run-name NAME
   --data-manifest MANIFEST [train flags]` (finds latest Drive-sync checkpoint,
   `--resume auto`, foreground unbuffered, appends `<sync-dir>/train.log`).
-- Kaggle state push/pull: `python kaggle/push_state.py --run NAME --state-root
-  /kaggle/working/state`; `python kaggle/pull_state.py --run NAME --missing-ok`.
-- Kaggle pair runner: `python kaggle/run_pair.py --specs SPEC_A SPEC_B
+- Kaggle state push/pull: `python kaggle_tools/push_state.py --run NAME --state-root
+  /kaggle/working/state`; `python kaggle_tools/pull_state.py --run NAME --missing-ok`.
+- Kaggle pair runner: `python kaggle_tools/run_pair.py --specs SPEC_A SPEC_B
   --data-manifest MANIFEST --max-wallclock-min 690 --sweep-flags "--precision
   fp16 --device cuda"`.
-- Kaggle data upload: `python kaggle/upload_data.py --chunk-dir chunk_000
+- Kaggle data upload: `python kaggle_tools/upload_data.py --chunk-dir chunk_000
   --dataset-name our-llm-data-chunk-000`.
 - Wall-clock pause: `python -m src.train ... --max-wallclock-min 690
   --state-root /kaggle/working/state` (writes full checkpoint + `PAUSED`,

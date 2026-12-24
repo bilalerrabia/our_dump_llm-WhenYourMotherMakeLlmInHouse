@@ -6,7 +6,7 @@ reads the shards straight from ``/kaggle/input/<slug>/manifest.json`` (no copy
 step; the loader memmaps the input mount read-only).
 
 Example:
-    python kaggle/upload_data.py --chunk-dir data/chunk_000 \
+    python kaggle_tools/upload_data.py --chunk-dir data/chunk_000 \
         --dataset-name our-llm-data-chunk-000
 """
 

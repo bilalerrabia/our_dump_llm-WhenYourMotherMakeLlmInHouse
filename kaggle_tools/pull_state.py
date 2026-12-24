@@ -6,7 +6,7 @@ continue on a fresh session. Files are verified against ``state_manifest.json``.
 ``--missing-ok`` makes an absent dataset a no-op (idempotent notebook pull).
 
 Examples:
-    python kaggle/pull_state.py --run moe_mla_gqa2_mla224_s123 --missing-ok
+    python kaggle_tools/pull_state.py --run moe_mla_gqa2_mla224_s123 --missing-ok
 """
 
 from __future__ import annotations

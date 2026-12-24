@@ -1,28 +1,22 @@
-Goal: make training survive short/limited GPU sessions and run on Kaggle (T4 x2,
-~12 h sessions, ~30 GPU-h/week, 20 GB working dir, internet on). No changes to
-the model forward; golden tests unchanged; CPU tests only.
-
-1. --max-wallclock-min N: when N minutes of wall-clock have elapsed, finish the
-   current step, write a full checkpoint (model, optimizer, scheduler, scaler,
-   RNG, data state), write a PAUSED marker file, and exit with code 0. Re-running
-   resumes. Also handle SIGTERM/SIGINT the same way.
-2. Checkpoint cadence default 10 min (Drive/Kaggle sync still immediate), keep
-   last 2.
-3. Storage abstraction: replace the hardcoded Drive paths with a --state-root
-   option; add a Kaggle backend: auto-detect /kaggle/working and /kaggle/input,
-   write state to /kaggle/working/state, and provide kaggle/push_state.py and
-   kaggle/pull_state.py that upload/download the run state (one full checkpoint,
-   best.pt, metrics.jsonl, summary.json, train.log) as a private Kaggle Dataset
-   via the kaggle API (token from Kaggle Secrets), with size checks (< 19 GB).
-4. kaggle/run_pair.py: start two independent runs in parallel, one per GPU
-   (CUDA_VISIBLE_DEVICES=0/1), each with its own run dir and log, same
-   --max-wallclock-min; report if either exits with an error; make sure
-   dataloader RAM (memmap) and Python memory stay small.
-5. kaggle/run.ipynb: an idempotent notebook: install deps (do not reinstall
-   torch), pull state if present, run_pair, then push state. Include a monitor
-   cell that prints the last 5 plain [train] lines.
-6. Data: script to upload the prepared chunk (chunk_000, ~1.3 GB) as a Kaggle
-   Dataset and make the notebook read it from /kaggle/input.
-7. Tests: wall-clock pause/resume equals an uninterrupted run (CPU, tiny),
-   SIGTERM handling, state push/pull with a mocked API.
-Report: STAGE8_REPORT.md including the exact Kaggle setup steps.
+Bug: our top-level package `kaggle/` shadows the pip package `kaggle`.
+src/kaggle_state.py does `from kaggle.api.kaggle_api_extended import KaggleApi`;
+with the repo root or cwd on sys.path this resolves to repo/kaggle (it has an
+__init__.py) -> ImportError -> misleading "[pull] error: the `kaggle` package is
+required". Reproduced on Kaggle with kaggle 1.8.4 installed and authenticating fine.
+Fix:
+1. Rename the directory `kaggle/` to `kaggle_tools/` and update every
+   reference: imports (e.g. kaggle.monitor), script paths used by
+   kaggle_tools/run.ipynb and the notebook cells, run_pair/push/pull/upload
+   references, docs, AGENT.md, tests/test_stage8.py, any Makefile/pyproject
+   entries.
+2. requirements-colab.txt: pin `kaggle>=1.7,<2` (1.8.4 verified working; 2.x
+   untested).
+3. In the notebook Setup cell, install requirements with
+   `sys.executable -m pip install ...` (the kernel python is /usr/bin/python3 while
+   plain `pip`/`python` point at /usr/local/bin).
+4. In the import-error handler, print the original exception (repr) instead of a
+   generic message.
+5. Regression test: with the repo root first on sys.path, importing the API
+   loader in src/kaggle_state resolves to the pip `kaggle` package (use a fake
+   package in a temp dir), not a local folder.
+6. Golden tests unchanged. Report STAGE8B_REPORT.md, push to main.

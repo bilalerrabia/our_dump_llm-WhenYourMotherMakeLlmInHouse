@@ -7,8 +7,8 @@ Credentials come from the environment, Kaggle Secrets (``KAGGLE_USERNAME`` /
 snapshot is rejected when it is >= 19 GB.
 
 Examples:
-    python kaggle/push_state.py --run moe_mla_gqa2_mla224_s123
-    python kaggle/push_state.py --run NAME --state-root /kaggle/working/state
+    python kaggle_tools/push_state.py --run moe_mla_gqa2_mla224_s123
+    python kaggle_tools/push_state.py --run NAME --state-root /kaggle/working/state
 """
 
 from __future__ import annotations
